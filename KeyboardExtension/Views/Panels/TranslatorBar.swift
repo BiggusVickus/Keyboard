@@ -1,8 +1,8 @@
 import SwiftUI
 import KeyboardCore
 
-/// Replaces the top bar while translating. Typing goes into the box here instead of the app;
-/// Insert puts the translation into the app.
+/// Replaces the top bar while translating. Typing goes into the box here instead of the app (it starts
+/// with the text from the ✦ menu); Insert puts the translation into the app, ‹ goes back to the menu.
 struct TranslatorBar: View {
     @ObservedObject var model: KeyboardViewModel
 
@@ -12,6 +12,15 @@ struct TranslatorBar: View {
     var body: some View {
         VStack(spacing: 6) {
             HStack(spacing: 6) {
+                Button(action: model.backToTools) {
+                    Image(systemName: "chevron.left")
+                        .font(.system(size: 16, weight: .semibold))
+                        .frame(width: 30, height: 26)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.tint)
+                .accessibilityLabel("Back to tools")
                 languageButton(from) { model.cycleTranslationLanguage(source: true) }
                 Button(action: model.swapTranslationLanguages) {
                     Image(systemName: "arrow.left.arrow.right")
@@ -21,10 +30,6 @@ struct TranslatorBar: View {
                 .accessibilityLabel("Swap languages")
                 languageButton(to) { model.cycleTranslationLanguage(source: false) }
                 Spacer(minLength: 0)
-                Button("Use my text", action: model.translateFieldText)
-                    .font(.footnote)
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
                 Button(action: model.closePanel) {
                     Image(systemName: "xmark")
                         .frame(width: 30, height: 26)
@@ -35,20 +40,8 @@ struct TranslatorBar: View {
             }
 
             // What you're typing.
-            HStack(spacing: 0) {
-                if model.translatorInput.isEmpty {
-                    Text("Type in \(from.englishName)…").foregroundStyle(.secondary)
-                } else {
-                    Text(model.translatorInput)
-                }
-                Rectangle().fill(.tint).frame(width: 2, height: 18)
-                Spacer(minLength: 0)
-            }
-            .font(.callout)
-            .lineLimit(2)
-            .padding(.horizontal, 8)
-            .frame(maxWidth: .infinity, minHeight: 34, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 8).fill(KeyColors.letter))
+            TextBox(text: model.boxText, placeholder: "Type in \(from.englishName)…")
+                .frame(height: 48)
 
             // The translation.
             HStack(spacing: 8) {

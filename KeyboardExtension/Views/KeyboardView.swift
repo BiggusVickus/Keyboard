@@ -1,31 +1,41 @@
 import SwiftUI
 import KeyboardCore
 
-/// The whole keyboard: the bar on top (suggestions, grammar chips, or the translator)
+/// The whole keyboard: the bar on top (suggestions, grammar chips, the ✦ menu or the translator)
 /// and below it the key rows, or a panel with grammar details or AI results.
 struct KeyboardView: View {
     @ObservedObject var model: KeyboardViewModel
 
     static let topBarHeight: CGFloat = 40
-    static let translatorBarHeight: CGFloat = 136
+    static let translatorBarHeight: CGFloat = 150
+    static let toolsBarHeight: CGFloat = 152
     static let bottomPadding: CGFloat = 4
     /// Four rows of keys. Panels get exactly this much room, so the keyboard never jumps.
     static let keyAreaHeight = CGFloat(KeyboardMetrics.keyAreaHeight)
 
+    static func barHeight(for panel: Panel) -> CGFloat {
+        switch panel {
+        case .translator: translatorBarHeight
+        case .tools: toolsBarHeight
+        default: topBarHeight
+        }
+    }
+
     /// Total height for the controller's constraint.
     static func height(for panel: Panel) -> CGFloat {
-        (panel == .translator ? translatorBarHeight : topBarHeight) + keyAreaHeight + bottomPadding
+        barHeight(for: panel) + keyAreaHeight + bottomPadding
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            if model.isTranslating {
-                TranslatorBar(model: model)
-                    .frame(height: Self.translatorBarHeight)
-            } else {
-                TopBar(model: model)
-                    .frame(height: Self.topBarHeight)
+            Group {
+                switch model.panel {
+                case .translator: TranslatorBar(model: model)
+                case .tools: ToolsPanel(model: model)
+                default: TopBar(model: model)
+                }
             }
+            .frame(height: Self.barHeight(for: model.panel))
             keyArea
                 .frame(height: Self.keyAreaHeight)
                 .padding(.bottom, Self.bottomPadding)
@@ -35,13 +45,10 @@ struct KeyboardView: View {
     @ViewBuilder
     private var keyArea: some View {
         switch model.panel {
-        case .none, .translator:
+        case .none, .tools, .translator:
             KeyArea(model: model, touches: model.touches)
         case .issue(let issue):
             IssuePanel(model: model, issue: issue)
-                .padding(.horizontal, CGFloat(KeyboardMetrics.horizontalPadding))
-        case .tools:
-            ToolsPanel(model: model)
                 .padding(.horizontal, CGFloat(KeyboardMetrics.horizontalPadding))
         case .review(let request):
             ReviewPanel(model: model, request: request)

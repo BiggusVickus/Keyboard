@@ -1,13 +1,23 @@
 import SwiftUI
 import KeyboardCore
 
-/// The AI's answer to "Is this correct?" or "Improve", with a button to use the new version.
+/// The AI's answer to "Is this correct?" or "Improve" for the text typed in the ✦ menu, with a button
+/// to insert it into the app, and ‹ to go back to the menu and edit the text.
 struct ReviewPanel: View {
     @ObservedObject var model: KeyboardViewModel
     let request: ReviewRequest
 
     var body: some View {
         PanelCard(onClose: model.closePanel) {
+            Button(action: model.backToTools) {
+                Image(systemName: "chevron.left")
+                    .font(.system(size: 16, weight: .semibold))
+                    .frame(width: 28, height: 28)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .foregroundStyle(.tint)
+            .accessibilityLabel("Back to tools")
             Text(request.mode == .check ? "Is this correct?" : "Improve")
                 .font(.subheadline.weight(.semibold))
             if case .loaded(let result) = model.review, request.mode == .check {
@@ -17,13 +27,10 @@ struct ReviewPanel: View {
         } content: {
             switch model.review {
             case .idle, .loading:
-                if let target = request.target {
-                    Text(scopeLabel(target)).font(.caption.weight(.medium)).foregroundStyle(.secondary)
-                    Text("“\(target.text)”").font(.callout).foregroundStyle(.secondary).lineLimit(2)
-                }
+                Text("“\(request.text)”").font(.callout).foregroundStyle(.secondary).lineLimit(3)
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text(request.target == nil ? "Reading your text…" : "Asking \(model.settings.aiProvider.title)…")
+                    Text("Asking \(model.settings.aiProvider.title)…")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -36,8 +43,8 @@ struct ReviewPanel: View {
                 resultView(result)
             }
         } actions: {
-            if case .loaded(let result) = model.review, let target = request.target, result.revised != target.text {
-                Button(target.isSelection ? "Replace selection" : "Replace text") { model.useRevision(result, for: request) }
+            if case .loaded(let result) = model.review {
+                Button(insertLabel(result)) { model.insertReviewed(result, for: request) }
                     .buttonStyle(.borderedProminent)
             }
             Spacer(minLength: 0)
@@ -47,9 +54,9 @@ struct ReviewPanel: View {
         .controlSize(.small)
     }
 
-    private func scopeLabel(_ target: ReviewTarget) -> String {
-        let words = target.text.split(whereSeparator: { $0.isWhitespace || $0.isNewline }).count
-        return (target.isSelection ? "Selected text" : "Whole text") + " · \(words) word\(words == 1 ? "" : "s")"
+    private func insertLabel(_ result: SentenceReview) -> String {
+        guard result.revised != request.text else { return "Insert" }
+        return request.mode == .check ? "Insert corrected" : "Insert improved"
     }
 
     @ViewBuilder
@@ -58,7 +65,7 @@ struct ReviewPanel: View {
             .font(.callout.weight(.medium))
             .fixedSize(horizontal: false, vertical: true)
 
-        if result.revised != request.target?.text {
+        if result.revised != request.text {
             Text(result.revised)
                 .font(.callout)
                 .padding(8)

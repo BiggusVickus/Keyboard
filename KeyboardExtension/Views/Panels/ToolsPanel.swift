@@ -1,51 +1,121 @@
 import SwiftUI
 import KeyboardCore
 
-/// The ✦ menu: ask the AI whether a sentence is correct, improve it, or open the translator.
+/// The ✦ menu. Replaces the top bar while open, with the keys still below: you type into the box
+/// here (not into the app), then ask the AI whether it's correct, improve it, or translate it.
 struct ToolsPanel: View {
     @ObservedObject var model: KeyboardViewModel
 
     var body: some View {
-        PanelCard(onClose: model.closePanel) {
-            Text("Taalhulp")
-                .font(.subheadline.weight(.semibold))
-        } content: {
-            if let sentence = model.currentSentence {
-                Text("“\(sentence)”")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            } else {
-                Text("Type a sentence, then check or improve it here. The translator works on its own text.")
-                    .font(.callout)
-                    .foregroundStyle(.secondary)
+        VStack(spacing: 6) {
+            HStack(spacing: 6) {
+                Image(systemName: "sparkles")
+                    .font(.system(size: 15, weight: .medium))
+                    .foregroundStyle(.tint)
+                Text("Taalhulp")
+                    .font(.subheadline.weight(.semibold))
+                if model.settings.aiProvider == .none {
+                    Text("Choose an AI helper in the Taalhulp app")
+                        .font(.caption2)
+                        .foregroundStyle(.orange)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.8)
+                }
+                Spacer(minLength: 0)
+                if !model.boxText.isEmpty {
+                    Button("Clear", action: model.clearBox)
+                        .font(.footnote)
+                        .buttonStyle(.plain)
+                        .foregroundStyle(.secondary)
+                        .frame(height: 28)
+                        .contentShape(Rectangle())
+                }
+                Button(action: model.closePanel) {
+                    Image(systemName: "xmark")
+                        .frame(width: 30, height: 28)
+                        .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .foregroundStyle(.secondary)
+                .accessibilityLabel("Close tools")
             }
-            if model.settings.aiProvider == .none {
-                Text("These tools need an AI helper. Choose one in the Taalhulp app (Settings → AI helper).")
-                    .font(.caption)
-                    .foregroundStyle(.orange)
+            .frame(height: 28)
+
+            TextBox(text: model.boxText, placeholder: "Type a sentence to check, improve or translate…")
+                .frame(height: 64)
+
+            HStack(spacing: 6) {
+                tool("Is this correct?", systemImage: "checkmark.bubble", enabled: model.boxHasWords) {
+                    model.startReview(.check)
+                }
+                tool("Improve", systemImage: "wand.and.stars", enabled: model.boxHasWords) {
+                    model.startReview(.improve)
+                }
+                tool("Translate", systemImage: "character.bubble", enabled: true) {
+                    model.openTranslator()
+                }
             }
-        } actions: {
-            tool("Is this correct?", systemImage: "checkmark.bubble") { model.startReview(.check) }
-            tool("Improve", systemImage: "wand.and.stars") { model.startReview(.improve) }
-            tool("Translate", systemImage: "character.bubble") { model.openTranslator() }
+            .frame(height: 36)
         }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 6)
     }
 
-    private func tool(_ title: String, systemImage: String, action: @escaping @MainActor () -> Void) -> some View {
+    private func tool(_ title: String, systemImage: String, enabled: Bool,
+                      action: @escaping @MainActor () -> Void) -> some View {
         Button(action: action) {
-            VStack(spacing: 4) {
+            HStack(spacing: 5) {
                 Image(systemName: systemImage)
-                    .font(.system(size: 20))
+                    .font(.system(size: 14))
                 Text(title)
-                    .font(.caption.weight(.medium))
+                    .font(.footnote.weight(.medium))
                     .lineLimit(1)
-                    .minimumScaleFactor(0.8)
+                    .minimumScaleFactor(0.7)
             }
-            .frame(maxWidth: .infinity, minHeight: 56)
+            .padding(.horizontal, 4)
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
             .background(RoundedRectangle(cornerRadius: 8).fill(KeyColors.letter))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plain)
+        .disabled(!enabled)
+        .opacity(enabled ? 1 : 0.45)
+    }
+}
+
+/// The keyboard's own text box (the ✦ menu and the translator). The keys type into it; it scrolls,
+/// and follows the cursor at the end of the text as you type.
+struct TextBox: View {
+    let text: String
+    let placeholder: String
+
+    private static let endID = "end"
+
+    var body: some View {
+        ScrollViewReader { scroller in
+            ScrollView(.vertical) {
+                VStack(spacing: 0) {
+                    content
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    Color.clear.frame(height: 1).id(Self.endID)
+                }
+                .padding(.horizontal, 8)
+                .padding(.vertical, 6)
+            }
+            .onAppear { scroller.scrollTo(Self.endID, anchor: .bottom) }
+            .onChange(of: text) { scroller.scrollTo(Self.endID, anchor: .bottom) }
+        }
+        .font(.callout)
+        .background(RoundedRectangle(cornerRadius: 8).fill(KeyColors.letter))
+        .clipShape(RoundedRectangle(cornerRadius: 8))
+    }
+
+    /// The text with a cursor after it, or the cursor and a hint when empty.
+    private var content: Text {
+        let cursor = Text("|").foregroundStyle(.tint)
+        if text.isEmpty {
+            return Text("\(cursor)\(Text(placeholder).foregroundStyle(.secondary))")
+        }
+        return Text("\(Text(text))\(cursor)")
     }
 }

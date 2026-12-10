@@ -15,11 +15,12 @@ enum Panel: Equatable {
     case none
     /// Details of one grammar issue, with Accept / Explain / Ignore.
     case issue(GrammarIssue)
-    /// The ✦ menu: Is this correct?, Improve, Translate.
+    /// The ✦ menu above the keys: a text box you type into, then Is this correct?, Improve or Translate.
     case tools
     /// The AI's answer to "Is this correct?" or "Improve".
     case review(ReviewRequest)
     /// The translator bar above the keys; typing goes into it instead of the app.
+    /// It shares its text box with the ✦ menu.
     case translator
 }
 
@@ -36,9 +37,8 @@ struct ReviewRequest: Equatable {
     }
 
     let mode: Mode
-    /// The selection or the whole text being reviewed. Nil while the text is still being read,
-    /// or when there was nothing to review.
-    let target: ReviewTarget?
+    /// What was typed in the ✦ menu's text box.
+    let text: String
 }
 
 enum GrammarStatus: Equatable {
@@ -75,8 +75,8 @@ final class KeyboardViewModel: ObservableObject {
     @Published private(set) var explanation: LoadState<String> = .idle
     @Published private(set) var review: LoadState<SentenceReview> = .idle
 
-    // Translator (milestone 5)
-    @Published private(set) var translatorInput = ""
+    // The text box of the ✦ menu and the translator (milestone 5)
+    @Published private(set) var boxText = ""
     @Published private(set) var translation: LoadState<Translation> = .idle
 
     /// Called when the keyboard needs a different height (the translator is taller).
@@ -104,8 +104,6 @@ final class KeyboardViewModel: ObservableObject {
     private var declinedExpansionWord: String?
     private var grammarResult: GrammarResult?
     private var ignoredIssues: Set<String> = []
-    /// The text from the field being translated (Insert replaces it); nil for typed text.
-    private var translationSource: ReviewTarget?
 
     private var deleteRepeatTask: Task<Void, Never>?
     private var grammarTask: Task<Void, Never>?
@@ -145,6 +143,12 @@ final class KeyboardViewModel: ObservableObject {
 
     var isTranslating: Bool { panel == .translator }
 
+    /// The ✦ menu and the translator have their own text box: keys type into it, not into the app.
+    var typesIntoBox: Bool { panel == .tools || panel == .translator }
+
+    /// Is this correct? and Improve need some words in the box.
+    var boxHasWords: Bool { boxText.contains(where: \.isLetter) }
+
     /// The translator types in its source language; otherwise the keyboard's current language.
     var layoutLanguage: KeyboardLanguage {
         isTranslating ? settings.translateFrom : settings.currentLanguage
@@ -152,7 +156,7 @@ final class KeyboardViewModel: ObservableObject {
 
     var layout: KeyboardLayout {
         let key = LayoutKey(language: layoutLanguage, page: page, showsGlobe: showsGlobe,
-                            field: isTranslating ? .text : traits.kind)
+                            field: typesIntoBox ? .text : traits.kind)
         if let cachedLayout, cachedLayout.key == key { return cachedLayout.layout }
         let layout = KeyboardLayout.make(language: key.language, page: key.page, showsGlobe: key.showsGlobe,
                                          field: key.field)
@@ -165,28 +169,25 @@ final class KeyboardViewModel: ObservableObject {
             shift: shift,
             spaceLabel: layoutLanguage.spaceBarLabel,
             languageLabel: layoutLanguage.shortLabel,
-            returnLabel: isTranslating ? "Translate" : traits.returnKey.label(for: layoutLanguage),
-            returnProminent: isTranslating || traits.returnKey.isProminent,
+            returnLabel: isTranslating ? "Translate"
+                : typesIntoBox ? ReturnKeyStyle.default.label(for: layoutLanguage)
+                : traits.returnKey.label(for: layoutLanguage),
+            returnProminent: isTranslating || (!typesIntoBox && traits.returnKey.isProminent),
             returnEnabled: returnKeyEnabled,
             hidesLabels: trackpad
         )
     }
 
-    /// Holding the space bar moves the cursor (not in the translator, which has its own text).
-    var trackpadAvailable: Bool { !isTranslating }
+    /// Holding the space bar moves the app's cursor (not while typing into the box).
+    var trackpadAvailable: Bool { !typesIntoBox }
 
     var returnKeyEnabled: Bool {
-        isTranslating || !traits.enablesReturnKeyAutomatically || hasText
-    }
-
-    /// The sentence the tools would work on, for the preview in the tools panel.
-    var currentSentence: String? {
-        TextEditing.currentSentence(before: context)?.text
+        typesIntoBox || !traits.enablesReturnKeyAutomatically || hasText
     }
 
     private var context: String { proxy.documentContextBeforeInput ?? "" }
-    private var activeEngine: TypingEngine { isTranslating ? bufferEngine : engine }
-    private var languageHelpAllowed: Bool { traits.wantsLanguageHelp && !isTranslating }
+    private var activeEngine: TypingEngine { typesIntoBox ? bufferEngine : engine }
+    private var languageHelpAllowed: Bool { traits.wantsLanguageHelp && !typesIntoBox }
     private var grammarAllowed: Bool { languageHelpAllowed && settings.grammarCheckEnabled }
 
     // MARK: - Events from the controller
@@ -220,7 +221,7 @@ final class KeyboardViewModel: ObservableObject {
         engine.updateAutoCapitalization()
         syncShift()
         // Coalesced with the update scheduled by the key press itself.
-        if !isTranslating { scheduleTextAnalysis() }
+        if !typesIntoBox { scheduleTextAnalysis() }
     }
 
     /// Contacts and text shortcuts from iOS (Settings → General → Keyboard → Text Replacement).
@@ -273,6 +274,8 @@ final class KeyboardViewModel: ObservableObject {
         case .returnKey:
             if isTranslating {
                 translateNow()
+            } else if typesIntoBox {
+                bufferEngine.newline()
             } else {
                 guard returnKeyEnabled else { return }
                 autocorrectCurrentWord()
@@ -368,7 +371,7 @@ final class KeyboardViewModel: ObservableObject {
     }
 
     private func autocorrectCurrentWord() {
-        guard !isTranslating, !TextEditing.isInsideWord(after: proxy.documentContextAfterInput) else { return }
+        guard !typesIntoBox, !TextEditing.isInsideWord(after: proxy.documentContextAfterInput) else { return }
         if expandCurrentWord() { return }
         guard languageHelpAllowed else { return }
         let word = TextEditing.currentWord(before: context)
@@ -414,7 +417,7 @@ final class KeyboardViewModel: ObservableObject {
     }
 
     private func updatePendingExpansion() {
-        let word = isTranslating ? "" : TextEditing.currentWord(before: context)
+        let word = typesIntoBox ? "" : TextEditing.currentWord(before: context)
         if word != declinedExpansionWord { declinedExpansionWord = nil }
         let match = word == declinedExpansionWord ? nil : TextExpander.match(word, in: settings.textExpansions)
         let offer = match.map { ExpansionOffer(typed: word, text: TextExpander.expandedText(for: word, using: $0)) }
@@ -536,16 +539,50 @@ final class KeyboardViewModel: ObservableObject {
 
     // MARK: - Tools: Is this correct? / Improve (milestone 4b)
 
+    /// ✦ opens the menu with an empty text box; keys type into it until the menu is closed.
     func openTools() {
-        setPanel(panel == .tools ? .none : .tools)
+        if panel == .tools {
+            closePanel()
+        } else {
+            aiTask?.cancel()
+            review = .idle
+            explanation = .idle
+            setBoxText("")
+            page = .letters
+            setPanel(.tools)
+            syncShift()
+        }
         buttonFeedback()
     }
 
-    /// Checks or improves the selected text, or the whole text field when nothing is selected.
-    func startReview(_ mode: ReviewRequest.Mode) {
+    /// The back arrow in the review panel and the translator: the menu again, with the box text kept
+    /// (coming from the translator, whatever is in its box now).
+    func backToTools() {
         aiTask?.cancel()
-        // Nil target = "Reading your text…" while the keyboard walks through the field.
-        setPanel(.review(ReviewRequest(mode: mode, target: nil)))
+        translateTask?.cancel()
+        review = .idle
+        translation = .idle
+        boxText = buffer.text
+        page = .letters
+        setPanel(.tools)
+        bufferEngine.noteExternalEdit()
+        syncShift()
+        buttonFeedback()
+    }
+
+    func clearBox() {
+        setBoxText("")
+        syncShift()
+        buttonFeedback()
+    }
+
+    /// Checks or improves what was typed in the box.
+    func startReview(_ mode: ReviewRequest.Mode) {
+        let text = buffer.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard text.contains(where: \.isLetter) else { return }
+        aiTask?.cancel()
+        setPanel(.review(ReviewRequest(mode: mode, text: text)))
+        buttonFeedback()
 
         let assistant: Assistant
         do {
@@ -558,107 +595,44 @@ final class KeyboardViewModel: ObservableObject {
         let language = settings.currentLanguage
         let level = settings.grammarLevel
         aiTask = Task { [weak self] in
-            guard let self else { return }
-            let target: ReviewTarget
-            switch await self.readFieldTarget() {
-            case .success(let found): target = found
-            case .failure(let problem):
-                guard !Task.isCancelled else { return }
-                self.review = .failed(problem.message)
-                return
-            }
-            guard !Task.isCancelled else { return }
-            self.setPanel(.review(ReviewRequest(mode: mode, target: target)))
             do {
                 let result = mode == .check
-                    ? try await assistant.check(target.text, language: language, level: level)
-                    : try await assistant.improve(target.text, language: language)
+                    ? try await assistant.check(text, language: language, level: level)
+                    : try await assistant.improve(text, language: language)
                 guard !Task.isCancelled else { return }
-                self.review = .loaded(result)
+                self?.review = .loaded(result)
             } catch {
                 guard !Task.isCancelled else { return }
-                self.review = .failed(Self.message(for: error))
+                self?.review = .failed(Self.message(for: error))
             }
         }
     }
 
-    struct ReadProblem: Error {
-        let message: String
-    }
-
-    /// The selection, or the whole text field when nothing is selected (see `FullText.readTarget`).
-    /// Saves what it saw step by step for the app (Settings → Text reading log).
-    private func readFieldTarget() async -> Result<ReviewTarget, ReadProblem> {
-        var log: [String] = []
-        let target = await FullText.readTarget(proxy, log: { log.append($0) }) {
-            try? await Task.sleep(for: .milliseconds(30))
-        }
-        store.saveTextReadLog(log)
-        engine.noteExternalEdit()  // the cursor may have moved to the end of the text
-        guard let target else {
-            return .failure(ReadProblem(message: "Couldn't read the whole text. Select the part you want, then try again. (The Taalhulp app shows what happened under Settings → Text reading log.)"))
-        }
-        guard target.text.contains(where: \.isLetter) else {
-            return .failure(ReadProblem(message: "Type some text first, or select the part you want."))
-        }
-        return .success(target)
-    }
-
-    /// Replaces the reviewed selection, or the whole text, with the AI's version.
-    func useRevision(_ result: SentenceReview, for request: ReviewRequest) {
-        guard let target = request.target else { return }
-        let replaced = switch target {
-        case .selection(let text): FullText.replaceSelection(text, with: result.revised, in: proxy)
-        case .wholeText(let text): FullText.replace(text, with: result.revised, in: proxy)
-        }
-        guard replaced else {
-            // The text, selection or cursor changed while the AI was thinking; don't overwrite the wrong thing.
-            review = .failed("The text changed in the meantime. Close this and try again.")
-            return
-        }
+    /// Puts the AI's version (the text as typed, if it was already right) into the app at the cursor.
+    func insertReviewed(_ result: SentenceReview, for request: ReviewRequest) {
+        insertIntoApp(result.revised)
         for change in result.changes where !change.optional {
             addToLearningLog(original: change.original, corrected: change.replacement, topic: change.grammarTopic,
                              explanation: change.explanation,
-                             sentence: FullText.sentence(containing: change.original, in: target.text))
+                             sentence: FullText.sentence(containing: change.original, in: request.text))
         }
         grammarResult = nil
-        engine.noteExternalEdit()
         closePanel()
     }
 
     // MARK: - Translator (milestone 5)
 
+    /// Opens the translator with the menu's box text already filled in, and translates it.
     func openTranslator() {
-        buffer.text = ""
-        translatorInput = ""
+        translateTask?.cancel()
         translation = .idle
-        translationSource = nil
+        boxText = buffer.text
         page = .letters
         setPanel(.translator)
-        bufferEngine.updateAutoCapitalization()
+        bufferEngine.noteExternalEdit()
         syncShift()
-    }
-
-    /// Puts the selected text, or the whole text field, into the translator, so Insert replaces it.
-    func translateFieldText() {
-        translateTask?.cancel()
-        translation = .loading
-        translateTask = Task { [weak self] in
-            guard let self else { return }
-            switch await self.readFieldTarget() {
-            case .success(let target):
-                guard !Task.isCancelled else { return }
-                self.translationSource = target
-                self.buffer.text = target.text
-                self.translatorInput = target.text
-                self.bufferEngine.noteExternalEdit()
-                self.syncShift()
-                await self.runTranslation()
-            case .failure(let problem):
-                guard !Task.isCancelled else { return }
-                self.translation = .failed(problem.message)
-            }
-        }
+        buttonFeedback()
+        translateNow()
     }
 
     /// Cycles the source or target language, skipping the one on the other side.
@@ -678,31 +652,15 @@ final class KeyboardViewModel: ObservableObject {
         (latest.translateFrom, latest.translateTo) = (latest.translateTo, latest.translateFrom)
         if case .loaded(let result) = translation {
             // Swapping after a translation: continue from the translated text.
-            buffer.text = result.translation
-            translatorInput = result.translation
-            translationSource = nil
+            setBoxText(result.translation)
         }
         saveTranslatorLanguages(latest)
     }
 
+    /// Puts the translation into the app at the cursor.
     func insertTranslation() {
         guard case .loaded(let result) = translation else { return }
-        let current = context
-        if let source = translationSource {
-            let replaced = switch source {
-            case .selection(let text): FullText.replaceSelection(text, with: result.translation, in: proxy)
-            case .wholeText(let text): FullText.replace(text, with: result.translation, in: proxy)
-            }
-            guard replaced else {
-                // Don't overwrite the wrong thing (or add a second copy next to the original).
-                translation = .failed("The text changed in the meantime. Tap Use my text again.")
-                return
-            }
-        } else {
-            let needsSpace = current.last.map { !$0.isWhitespace } ?? false
-            proxy.insertText((needsSpace ? " " : "") + result.translation)
-        }
-        engine.noteExternalEdit()
+        insertIntoApp(result.translation)
         closePanel()
     }
 
@@ -758,6 +716,7 @@ final class KeyboardViewModel: ObservableObject {
         explanation = .idle
         review = .idle
         setPanel(.none)
+        page = .letters
         engine.updateAutoCapitalization()
         syncShift()
         textChanged()
@@ -765,9 +724,23 @@ final class KeyboardViewModel: ObservableObject {
 
     private func setPanel(_ newPanel: Panel) {
         guard newPanel != panel else { return }
-        let heightChanges = (newPanel == .translator) != (panel == .translator)
         panel = newPanel
-        if heightChanges { onPanelChange?(newPanel) }
+        // The ✦ menu and the translator are taller than the suggestion bar.
+        onPanelChange?(newPanel)
+    }
+
+    /// Replaces everything in the menu / translator text box; the cursor goes to the end.
+    private func setBoxText(_ text: String) {
+        buffer.text = text
+        boxText = text
+        bufferEngine.noteExternalEdit()
+    }
+
+    /// Inserts at the app's cursor, with a space first if it would otherwise stick to the word before.
+    private func insertIntoApp(_ text: String) {
+        let needsSpace = context.last.map { !$0.isWhitespace } ?? false
+        proxy.insertText((needsSpace ? " " : "") + text)
+        engine.noteExternalEdit()
     }
 
     // MARK: - Helpers
@@ -786,9 +759,9 @@ final class KeyboardViewModel: ObservableObject {
     /// and grammar (spell checking takes a few milliseconds) wait until the key press is on screen.
     private func afterEdit() {
         syncShift()
-        if isTranslating {
-            translatorInput = buffer.text
-            scheduleTranslation()
+        if typesIntoBox {
+            boxText = buffer.text
+            if isTranslating { scheduleTranslation() }
         } else {
             if let proxy = controller?.textDocumentProxy, hasText != proxy.hasText { hasText = proxy.hasText }
             scheduleTextAnalysis()
@@ -801,7 +774,7 @@ final class KeyboardViewModel: ObservableObject {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.textAnalysisPending = false
-            if !self.isTranslating { self.textChanged() }
+            if !self.typesIntoBox { self.textChanged() }
         }
     }
 

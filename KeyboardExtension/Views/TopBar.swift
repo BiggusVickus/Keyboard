@@ -11,14 +11,14 @@ struct TopBar: View {
             Button {
                 model.openTools()
             } label: {
-                Image(systemName: model.panel == .tools ? "xmark" : "sparkles")
+                Image(systemName: "sparkles")
                     .font(.system(size: 17, weight: .medium))
                     .frame(width: 38, height: 34)
                     .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
             .foregroundStyle(.tint)
-            .accessibilityLabel(model.panel == .tools ? "Close tools" : "Taalhulp tools")
+            .accessibilityLabel("Taalhulp tools")
 
             content
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
