@@ -99,6 +99,8 @@ Put the .ipa and the `Tools/windows` folder on the PC.
 
 **From then on:** plug in the iPhone. Within seconds a background task re-signs and reinstalls Taalhulp, and a Windows notification says "Taalhulp refreshed". Plugging in again within 12 hours does nothing (change with `-MinHoursBetweenRefreshes 0` to refresh on every connection). Settings, learned words and the learning log survive each refresh.
 
+**Without a cable (backup):** when the iPhone is on the same Wi-Fi as the PC, the watcher also works over Wi-Fi: a new build goes on right away, and the same build is re-signed once the last refresh is 5 days old, so the app never runs out even if you don't plug in. The cable stays the main route (re-signs after 12 hours, and goes first when both are there). Needs, once: iTunes → the iPhone (connected by cable) → Summary → **Sync with this iPhone over Wi-Fi** → Apply; the PC and iPhone on the same network (not Tailscale: Wi-Fi sync finds the phone by Bonjour). The iPhone shows up over Wi-Fi mostly while it is unlocked or charging. Change the 5 days with `-WifiResignAfterDays`, or turn Wi-Fi off with `-NoWifi` (both on `Watch-iPhone.ps1`).
+
 - **Refresh right now:** `powershell -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\TaalhulpRefresh\Watch-iPhone.ps1" -Once`
 - **New build from the Mac:** `.\Setup-AutoRefresh.ps1 -Ipa ..\Taalhulp.ipa -UpdateIpaOnly`
 - **"Apple sign-in expired":** `.\Setup-AutoRefresh.ps1 -LoginOnly -AppleId you@example.com`

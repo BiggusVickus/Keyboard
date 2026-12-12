@@ -4,6 +4,10 @@
     7-day limit of a free Apple ID never runs out. Runs hidden in the background
     (Setup-AutoRefresh.ps1 starts it at every Windows logon).
 
+    Wi-Fi is the backup: when the iPhone is on the same network as the PC (Wi-Fi sync on, see
+    the README), new builds go on over Wi-Fi too, and the app is re-signed over Wi-Fi once it is
+    WifiResignAfterDays old, so it never expires even if you don't plug in.
+
     When the iPhone connects, it first downloads the newest build from the GitHub repo's
     "latest" release (made by .github/workflows/build.yml). A build the iPhone doesn't have yet
     is installed right away; the same build is only re-signed after MinHoursBetweenRefreshes.
@@ -12,14 +16,23 @@
     Plugging in again within this many hours of a successful refresh does nothing, unless there
     is a new build. 0 = refresh on every connection.
 
+.PARAMETER WifiResignAfterDays
+    Over Wi-Fi, the same build is only re-signed once the last refresh is this old (the app
+    stops opening after 7 days). Cable keeps using MinHoursBetweenRefreshes.
+
+.PARAMETER NoWifi
+    Cable only, like before.
+
 .PARAMETER Once
-    Refresh the connected iPhone right now, then exit (for testing).
+    Refresh the connected iPhone right now (cable or Wi-Fi), then exit (for testing).
 
 .PARAMETER Repo
     GitHub repo ("owner/name") whose "latest" release holds Taalhulp.ipa. Empty = don't download.
 #>
 param(
     [double]$MinHoursBetweenRefreshes = 12,
+    [double]$WifiResignAfterDays = 5,
+    [switch]$NoWifi,
     [switch]$Once,
     [string]$Repo = 'BiggusVickus/Keyboard'
 )
@@ -89,8 +102,8 @@ function ConvertFrom-PlistNode([System.Xml.XmlNode]$Node) {
     }
 }
 
-# iPhones connected by cable: @{ DeviceId = <number for this connection>; Udid = <serial> }.
-function Get-UsbIPhones {
+# Connected iPhones: @{ DeviceId = <number for this connection>; Udid = <serial>; Via = 'cable' | 'Wi-Fi' }.
+function Get-IPhones {
     $client = New-Object System.Net.Sockets.TcpClient
     try {
         $client.Connect('127.0.0.1', 27015)
@@ -118,14 +131,18 @@ function Get-UsbIPhones {
         $plist = ConvertFrom-PlistNode $doc.DocumentElement.SelectSingleNode('dict')
 
         $script:serviceWarningShown = $false
-        $devices = @()
+        # One entry per iPhone: by cable if it is plugged in, else over Wi-Fi (Wi-Fi sync).
+        $byUdid = [ordered]@{}
         foreach ($device in @($plist['DeviceList'])) {
             if (-not $device) { continue }
             $props = $device['Properties']
-            if ($props['ConnectionType'] -ne 'USB') { continue }   # cable only, not Wi-Fi sync
-            $devices += [pscustomobject]@{ DeviceId = $device['DeviceID']; Udid = $props['SerialNumber'] }
+            $via = switch ($props['ConnectionType']) { 'USB' { 'cable' } 'Network' { 'Wi-Fi' } default { $null } }
+            if (-not $via -or ($via -eq 'Wi-Fi' -and $NoWifi)) { continue }
+            $udid = $props['SerialNumber']
+            if ($byUdid.Contains($udid) -and $byUdid[$udid].Via -eq 'cable') { continue }
+            $byUdid[$udid] = [pscustomobject]@{ DeviceId = $device['DeviceID']; Udid = $udid; Via = $via }
         }
-        return $devices
+        return @($byUdid.Values)
     } catch {
         # Logged once, not every 5 seconds.
         if (-not $script:serviceWarningShown) {
@@ -210,7 +227,7 @@ function Invoke-Refresh($Device) {
         Show-Notification 'Taalhulp not refreshed' "Taalhulp.ipa is missing in $Dir" $true
         return $false
     }
-    Write-Log "Refreshing on $($Device.Udid) (connection $($Device.DeviceId))..."
+    Write-Log "Refreshing on $($Device.Udid) over $($Device.Via) (connection $($Device.DeviceId))..."
     $env:RUST_LOG = 'info'
     # plumesign logs to stderr; Windows PowerShell would treat that as an error under 'Stop'.
     $previous = $ErrorActionPreference
@@ -224,7 +241,8 @@ function Invoke-Refresh($Device) {
     if ($code -eq 0) {
         $until = (Get-Date).AddDays(7).ToString('dddd d MMM')
         Write-Log "Done. Valid until about $until."
-        Show-Notification 'Taalhulp refreshed' "Works until about $until. You can unplug."
+        $tail = if ($Device.Via -eq 'cable') { 'You can unplug.' } else { 'Installed over Wi-Fi.' }
+        Show-Notification 'Taalhulp refreshed' "Works until about $until. $tail"
         return $true
     }
     $hint = if (($output -join "`n") -match 'login|session|auth|401|token') {
@@ -250,8 +268,8 @@ function Complete-Refresh($Device, [string]$Stamp) {
 }
 
 if ($Once) {
-    $devices = @(Get-UsbIPhones)
-    if ($devices.Count -eq 0) { Write-Host 'No iPhone connected by cable.'; exit 1 }
+    $devices = @(Get-IPhones)
+    if ($devices.Count -eq 0) { Write-Host 'No iPhone connected (by cable or over Wi-Fi).'; exit 1 }
     Update-IpaFromGitHub
     foreach ($d in $devices) {
         $stamp = Get-IpaStamp
@@ -263,19 +281,27 @@ if ($Once) {
 
 Write-Log 'Watcher started.'
 $connected = @{}      # UDID -> time it was first seen in this connection
+$via = @{}            # UDID -> 'cable' or 'Wi-Fi' for this connection
 $lastAttempt = @{}    # UDID -> last attempt (success or not)
+$lastGitHubCheck = [datetime]::MinValue
 while ($true) {
     try {
         $now = Get-Date
-        $devices = @(Get-UsbIPhones)
+        $devices = @(Get-IPhones)
         $present = @{}
         foreach ($d in $devices) {
             $present[$d.Udid] = $true
-            if (-not $connected.ContainsKey($d.Udid)) {
+            # Plugging in a phone that was on Wi-Fi counts as a new connection (cable goes first).
+            if (-not $connected.ContainsKey($d.Udid) -or $via[$d.Udid] -ne $d.Via) {
                 $connected[$d.Udid] = $now
-                Write-Log "iPhone connected: $($d.Udid)"
-                # Once per connection: fetch a newer build if GitHub has one.
+                $via[$d.Udid] = $d.Via
+                Write-Log "iPhone connected over $($d.Via): $($d.Udid)"
                 Update-IpaFromGitHub
+                $lastGitHubCheck = $now
+            } elseif (($now - $lastGitHubCheck).TotalMinutes -ge 30) {
+                # A phone can stay on Wi-Fi for hours: look for a new build now and then.
+                Update-IpaFromGitHub
+                $lastGitHubCheck = $now
             }
             # Give the phone a few seconds after plugging in (trust, pairing) before installing.
             if (($now - $connected[$d.Udid]).TotalSeconds -lt 5) { continue }
@@ -286,7 +312,10 @@ while ($true) {
             # re-sign interval. (No record yet = installed before this was tracked: compare dates.)
             $newBuild = if ($installed.ContainsKey($d.Udid)) { $installed[$d.Udid] -ne $stamp }
                         else { $last -and (Test-Path $Ipa) -and (Get-Item $Ipa).LastWriteTime -gt $last }
-            $due = (-not $last) -or $newBuild -or (($now - $last).TotalHours -ge $MinHoursBetweenRefreshes)
+            # Cable: re-sign after MinHoursBetweenRefreshes. Wi-Fi is the backup: only once the app
+            # gets close to its 7-day end, so it doesn't reinstall every time the phone is nearby.
+            $resignAfterHours = if ($d.Via -eq 'cable') { $MinHoursBetweenRefreshes } else { $WifiResignAfterDays * 24 }
+            $due = (-not $last) -or $newBuild -or (($now - $last).TotalHours -ge $resignAfterHours)
             # Once tried during this connection, wait 30 minutes before trying again.
             $tried = $lastAttempt[$d.Udid]
             $retryOk = (-not $tried) -or ($tried -lt $connected[$d.Udid]) -or (($now - $tried).TotalMinutes -ge 30)
@@ -299,7 +328,8 @@ while ($true) {
         foreach ($udid in @($connected.Keys)) {
             if (-not $present.ContainsKey($udid)) {
                 $connected.Remove($udid)
-                Write-Log "iPhone disconnected: $udid"
+                Write-Log "iPhone disconnected ($($via[$udid])): $udid"
+                $via.Remove($udid)
             }
         }
     } catch {
