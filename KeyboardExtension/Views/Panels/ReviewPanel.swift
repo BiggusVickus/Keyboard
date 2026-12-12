@@ -55,8 +55,10 @@ struct ReviewPanel: View {
     }
 
     private func insertLabel(_ result: SentenceReview) -> String {
-        guard result.revised != request.text else { return "Insert" }
-        return request.mode == .check ? "Insert corrected" : "Insert improved"
+        // Use my text: the result goes in place of the app's text.
+        let verb = model.boxReplacesFieldText ? "Replace with" : "Insert"
+        guard result.revised != request.text else { return model.boxReplacesFieldText ? "Keep" : "Insert" }
+        return "\(verb) \(request.mode == .check ? "corrected" : "improved")"
     }
 
     @ViewBuilder

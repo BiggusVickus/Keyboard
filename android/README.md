@@ -13,8 +13,10 @@ prompts.
   🔵 optional tip. Tap a chip: **→ fix** to accept, **Explain** (AI), **Ignore**.
 - **✦ tools:** *Is this correct?*, *Improve* and *Translate* work on the selected text, or the
   whole text field when nothing is selected. Android hands a keyboard the whole text directly, so
-  this works in WhatsApp and mail apps without the iPhone's workarounds.
-- **Translator:** type in the box above the keys, or tap **Use my text**; **Replace** / **Insert**
+  this works in WhatsApp and mail apps without the iPhone's workarounds. **Select all** selects the
+  whole text field; **Paste** puts the copied text in the text field.
+- **Translator:** type in the box above the keys, tap **Paste** for copied text, or tap **Use my
+  text**; **Replace** / **Insert**
   puts the translation in. Dutch ↔ English goes to your translation server (PC, then Pi); German,
   or both servers off, goes to the AI helper.
 - **AI helper:** local (Ollama: PC first, Pi as backup, model dropdown, "Let the model think" off

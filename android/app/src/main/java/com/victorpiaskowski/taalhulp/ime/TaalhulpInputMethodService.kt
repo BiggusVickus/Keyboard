@@ -1,5 +1,6 @@
 package com.victorpiaskowski.taalhulp.ime
 
+import android.content.ClipboardManager
 import android.content.SharedPreferences
 import android.content.res.Configuration
 import android.inputmethodservice.InputMethodService
@@ -14,6 +15,7 @@ import android.view.inputmethod.EditorInfo
 import android.view.inputmethod.InputMethodManager
 import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.Toast
 import com.victorpiaskowski.taalhulp.app.SettingsStore
 import com.victorpiaskowski.taalhulp.core.AiClientFactory
 import com.victorpiaskowski.taalhulp.core.AiException
@@ -483,6 +485,35 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
         }
     }
 
+    // MARK: - Clipboard and selection
+
+    /** The copied text, or null (with a short message) when nothing is copied. */
+    private fun clipboardText(): String? {
+        // Android lets the keyboard that is in use read the clipboard.
+        val clip = (getSystemService(CLIPBOARD_SERVICE) as ClipboardManager).primaryClip
+        val text = clip?.takeIf { it.itemCount > 0 }?.getItemAt(0)?.coerceToText(this)?.toString()
+        if (text.isNullOrEmpty()) {
+            Toast.makeText(this, "Nothing copied yet.", Toast.LENGTH_SHORT).show()
+            return null
+        }
+        return text
+    }
+
+    /** Pastes the copied text into the app's text field, over the selection if there is one. */
+    private fun pasteIntoField() {
+        val text = clipboardText() ?: return
+        currentInputConnection?.commitText(text, 1)
+        closePanel()
+    }
+
+    /** Selects the whole text field, so the ✦ tools (and the app's Copy/Cut) work on all of it. */
+    private fun selectAll() {
+        val connection = currentInputConnection ?: return
+        if (!connection.performContextMenuAction(android.R.id.selectAll)) {
+            FieldText.whole(connection)?.let { connection.setSelection(0, it.length) }
+        }
+    }
+
     // MARK: - Panels
 
     private fun openPanel(newPanel: Panel) {
@@ -639,6 +670,15 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
         translateNow()
     }
 
+    /** Adds the copied text to the translator box and translates it right away. */
+    private fun pasteIntoTranslator() {
+        val text = clipboardText() ?: return
+        if (translatorInput.isNotEmpty() && !translatorInput.last().isWhitespace()) translatorInput.append(' ')
+        translatorInput.append(text)
+        translatorEdited()
+        translateNow()
+    }
+
     private fun insertTranslation(result: Translation) {
         val connection = currentInputConnection ?: return
         val source = translationSource
@@ -734,8 +774,12 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
             ui.button("Improve") { startReview(check = false) },
             ui.button("Translate") { openTranslator() },
         )
+        val editing = ui.row(8,
+            ui.button("Select all") { selectAll() },
+            ui.button("Paste") { pasteIntoField() },
+        )
         val note = ui.text("Works on the selected text, or the whole text field when nothing is selected.", 12f, ui.colors.secondaryText)
-        return ui.panel(header, listOf(ui.horizontalScroll(buttons), note), null)
+        return ui.panel(header, listOf(ui.horizontalScroll(buttons), ui.horizontalScroll(editing), note), null)
     }
 
     private fun issuePanel(ui: Ui, issue: GrammarIssue): View {
@@ -837,8 +881,9 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
             }
         }
         val loaded = translation as? LoadState.Loaded
-        val actions = loaded?.let { ui.row(8, ui.button(if (translationSource != null) "Replace" else "Insert", prominent = true) { insertTranslation(it.value) }) }
-        return ui.panel(header, content, actions, maxHeightDp = 200)
+        val actions = mutableListOf<View>(ui.button("Paste") { pasteIntoTranslator() })
+        loaded?.let { actions += ui.button(if (translationSource != null) "Replace" else "Insert", prominent = true) { insertTranslation(it.value) } }
+        return ui.panel(header, content, ui.row(8, *actions.toTypedArray()), maxHeightDp = 200)
     }
 
     private fun message(error: Exception): String = when (error) {

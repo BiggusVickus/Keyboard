@@ -78,6 +78,11 @@ final class KeyboardViewModel: ObservableObject {
     // The text box of the ✦ menu and the translator (milestone 5)
     @Published private(set) var boxText = ""
     @Published private(set) var translation: LoadState<Translation> = .idle
+    /// The box holds the app's own text (Use my text): Insert then replaces it in the app instead
+    /// of adding a second copy. Only while the box still holds exactly that text.
+    @Published private(set) var boxSource: ReviewTarget?
+    /// A short note on the box: reading the app's text, nothing copied, and so on.
+    @Published private(set) var boxNote: String?
 
     /// Called when the keyboard needs a different height (the translator is taller).
     var onPanelChange: ((Panel) -> Void)?
@@ -109,6 +114,7 @@ final class KeyboardViewModel: ObservableObject {
     private var grammarTask: Task<Void, Never>?
     private var aiTask: Task<Void, Never>?
     private var translateTask: Task<Void, Never>?
+    private var readTask: Task<Void, Never>?
     /// Suggestions and grammar are refreshed just after a key press is drawn, not before.
     private var textAnalysisPending = false
     private var cachedLayout: (key: LayoutKey, layout: KeyboardLayout)?
@@ -148,6 +154,9 @@ final class KeyboardViewModel: ObservableObject {
 
     /// Is this correct? and Improve need some words in the box.
     var boxHasWords: Bool { boxText.contains(where: \.isLetter) }
+
+    /// Insert puts the result in place of the app's text the box came from (Use my text).
+    var boxReplacesFieldText: Bool { boxSource?.text == boxText }
 
     /// The translator types in its source language; otherwise the keyboard's current language.
     var layoutLanguage: KeyboardLanguage {
@@ -608,9 +617,13 @@ final class KeyboardViewModel: ObservableObject {
         }
     }
 
-    /// Puts the AI's version (the text as typed, if it was already right) into the app at the cursor.
+    /// Puts the AI's version (the text as typed, if it was already right) into the app: in place of
+    /// the app's text when the box came from Use my text, otherwise at the cursor.
     func insertReviewed(_ result: SentenceReview, for request: ReviewRequest) {
-        insertIntoApp(result.revised)
+        guard putIntoApp(result.revised) else {
+            review = .failed(Self.fieldChangedMessage)
+            return
+        }
         for change in result.changes where !change.optional {
             addToLearningLog(original: change.original, corrected: change.replacement, topic: change.grammarTopic,
                              explanation: change.explanation,
@@ -657,11 +670,90 @@ final class KeyboardViewModel: ObservableObject {
         saveTranslatorLanguages(latest)
     }
 
-    /// Puts the translation into the app at the cursor.
+    /// Puts the translation into the app: in place of the app's text when the box came from Use my
+    /// text, otherwise at the cursor.
     func insertTranslation() {
         guard case .loaded(let result) = translation else { return }
-        insertIntoApp(result.translation)
+        guard putIntoApp(result.translation) else {
+            translation = .failed(Self.fieldChangedMessage)
+            return
+        }
         closePanel()
+    }
+
+    // MARK: - Filling the box: Paste and Use my text
+
+    private static let fieldChangedMessage = "The text in the app changed in the meantime. Tap Use my text again."
+
+    /// Adds the copied text to the box (the ✦ menu or the translator).
+    func pasteIntoBox() {
+        buttonFeedback()
+        guard hasFullAccess else {
+            // iOS only lets keyboards with Full Access read what was copied.
+            boxNote = "Paste needs Full Access (Settings → General → Keyboard → Keyboards → Taalhulp)."
+            return
+        }
+        guard let copied = UIPasteboard.general.string, !copied.isEmpty else {
+            boxNote = "Nothing copied yet."
+            return
+        }
+        let current = buffer.text
+        let separator = current.isEmpty || current.last?.isWhitespace == true ? "" : " "
+        setBoxText(current + separator + copied)
+        syncShift()
+        if isTranslating { translateNow() }
+    }
+
+    /// Puts the app's text in the box: the selection, or the whole text field when nothing is
+    /// selected. Insert then replaces it in the app.
+    func useFieldText() {
+        buttonFeedback()
+        readTask?.cancel()
+        boxNote = "Reading your text…"
+        readTask = Task { [weak self] in
+            guard let self else { return }
+            var log: [String] = []
+            let target = await FullText.readTarget(self.proxy, log: { log.append($0) }) {
+                try? await Task.sleep(for: .milliseconds(30))
+            }
+            self.store.saveTextReadLog(log)
+            self.engine.noteExternalEdit()  // reading moves the app's cursor to the end of the text
+            guard !Task.isCancelled, self.typesIntoBox else { return }
+            guard let target else {
+                self.boxNote = "Couldn't read the whole text. Select the part you want, then try again."
+                return
+            }
+            guard target.text.contains(where: \.isLetter) else {
+                self.boxNote = "There's no text in the app's text field yet."
+                return
+            }
+            self.setBoxText(target.text)
+            self.boxSource = target
+            self.syncShift()
+            if self.isTranslating { self.translateNow() }
+        }
+    }
+
+    /// Puts `text` into the app: in place of the app's text the box came from (Use my text), or at
+    /// the cursor. False, and nothing changed, when the app's text changed in the meantime.
+    private func putIntoApp(_ text: String) -> Bool {
+        guard let source = boxSource, buffer.text == source.text else {
+            insertIntoApp(text)
+            return true
+        }
+        // The AI trims the text: keep the space or new line the original ended with.
+        var trailing = ""
+        for character in source.text.reversed() {
+            guard character.isWhitespace else { break }
+            trailing.insert(character, at: trailing.startIndex)
+        }
+        let replacement = text.last?.isWhitespace == true ? text : text + trailing
+        let replaced = switch source {
+        case .selection(let original): FullText.replaceSelection(original, with: replacement, in: proxy)
+        case .wholeText(let original): FullText.replace(original, with: replacement, in: proxy)
+        }
+        if replaced { engine.noteExternalEdit() }
+        return replaced
     }
 
     private func saveTranslatorLanguages(_ latest: TaalhulpSettings) {
@@ -713,6 +805,8 @@ final class KeyboardViewModel: ObservableObject {
     func closePanel() {
         aiTask?.cancel()
         translateTask?.cancel()
+        readTask?.cancel()
+        boxNote = nil
         explanation = .idle
         review = .idle
         setPanel(.none)
@@ -733,6 +827,8 @@ final class KeyboardViewModel: ObservableObject {
     private func setBoxText(_ text: String) {
         buffer.text = text
         boxText = text
+        boxSource = nil
+        boxNote = nil
         bufferEngine.noteExternalEdit()
     }
 
@@ -761,6 +857,7 @@ final class KeyboardViewModel: ObservableObject {
         syncShift()
         if typesIntoBox {
             boxText = buffer.text
+            boxNote = nil
             if isTranslating { scheduleTranslation() }
         } else {
             if let proxy = controller?.textDocumentProxy, hasText != proxy.hasText { hasText = proxy.hasText }

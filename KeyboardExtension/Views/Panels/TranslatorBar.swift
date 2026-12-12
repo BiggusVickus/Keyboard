@@ -30,6 +30,7 @@ struct TranslatorBar: View {
                 .accessibilityLabel("Swap languages")
                 languageButton(to) { model.cycleTranslationLanguage(source: false) }
                 Spacer(minLength: 0)
+                BoxButtons(model: model)
                 Button(action: model.closePanel) {
                     Image(systemName: "xmark")
                         .frame(width: 30, height: 26)
@@ -42,12 +43,13 @@ struct TranslatorBar: View {
             // What you're typing.
             TextBox(text: model.boxText, placeholder: "Type in \(from.englishName)…")
                 .frame(height: 48)
+                .overlay(alignment: .bottomTrailing) { BoxNote(model: model) }
 
             // The translation.
             HStack(spacing: 8) {
                 result
                     .frame(maxWidth: .infinity, alignment: .leading)
-                Button("Insert", action: model.insertTranslation)
+                Button(model.boxReplacesFieldText ? "Replace" : "Insert", action: model.insertTranslation)
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
                     .disabled(!isLoaded)

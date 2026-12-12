@@ -22,6 +22,7 @@ struct ToolsPanel: View {
                         .minimumScaleFactor(0.8)
                 }
                 Spacer(minLength: 0)
+                BoxButtons(model: model)
                 if !model.boxText.isEmpty {
                     Button("Clear", action: model.clearBox)
                         .font(.footnote)
@@ -43,6 +44,7 @@ struct ToolsPanel: View {
 
             TextBox(text: model.boxText, placeholder: "Type a sentence to check, improve or translate…")
                 .frame(height: 64)
+                .overlay(alignment: .bottomTrailing) { BoxNote(model: model) }
 
             HStack(spacing: 6) {
                 tool("Is this correct?", systemImage: "checkmark.bubble", enabled: model.boxHasWords) {
@@ -80,6 +82,48 @@ struct ToolsPanel: View {
         .buttonStyle(.plain)
         .disabled(!enabled)
         .opacity(enabled ? 1 : 0.45)
+    }
+}
+
+/// Paste (what you copied) and Use my text (the app's selection, or its whole text field) fill the
+/// box, so you don't have to copy the text you want checked or translated.
+struct BoxButtons: View {
+    @ObservedObject var model: KeyboardViewModel
+
+    var body: some View {
+        HStack(spacing: 10) {
+            Button("Paste", action: model.pasteIntoBox)
+                .accessibilityHint("Adds the text you copied to the box")
+            Button("Use my text", action: model.useFieldText)
+                .accessibilityHint("Puts the selected text, or all text in the app's text field, in the box")
+        }
+        .font(.footnote.weight(.medium))
+        .buttonStyle(.plain)
+        .foregroundStyle(.tint)
+        .lineLimit(1)
+        .fixedSize()
+    }
+}
+
+/// A short note in the corner of the box (reading the app's text, nothing copied, …).
+struct BoxNote: View {
+    @ObservedObject var model: KeyboardViewModel
+
+    private var note: String? {
+        model.boxNote ?? (model.boxReplacesFieldText ? "Your text from the app: the result replaces it" : nil)
+    }
+
+    var body: some View {
+        if let note {
+            Text(note)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 3)
+                .background(RoundedRectangle(cornerRadius: 6).fill(KeyColors.special))
+                .padding(4)
+        }
     }
 }
 
