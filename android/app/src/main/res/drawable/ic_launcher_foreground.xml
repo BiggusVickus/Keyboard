@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- A speech bubble with three keyboard keys: Taalhulp, a language keyboard. 108dp canvas, art in the middle 66dp. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+    <path
+        android:fillColor="#FFFFFF"
+        android:pathData="M32,34 h44 a8,8 0 0 1 8,8 v22 a8,8 0 0 1 -8,8 h-22 l-10,9 v-9 h-12 a8,8 0 0 1 -8,-8 v-22 a8,8 0 0 1 8,-8 z" />
+    <path
+        android:fillColor="#1F5FBF"
+        android:pathData="M34,44 h10 v8 h-10 z M49,44 h10 v8 h-10 z M64,44 h10 v8 h-10 z M38,57 h32 v6 h-32 z" />
+</vector>

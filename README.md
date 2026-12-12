@@ -1,5 +1,7 @@
 # Taalhulp: an EN / DE / NL keyboard with a grammar coach
 
+**Android:** there is also a Kotlin version for the Pixel 9 in [`android/`](android/README.md) (keyboard, grammar chips, AI tools and translator; built and published as an APK by GitHub).
+
 A custom iOS keyboard for typing English, German and Dutch. It has autocorrect, a grammar check (de/het, word order, verb forms…) with English explanations, and a built-in translator.
 
 ## Status
