@@ -30,6 +30,7 @@ import com.victorpiaskowski.taalhulp.core.KeyboardLanguage
 import com.victorpiaskowski.taalhulp.core.KeyboardLayout
 import com.victorpiaskowski.taalhulp.core.KeyboardPage
 import com.victorpiaskowski.taalhulp.core.LanguageToolClient
+import com.victorpiaskowski.taalhulp.core.ReviewProgress
 import com.victorpiaskowski.taalhulp.core.SentenceReview
 import com.victorpiaskowski.taalhulp.core.TaalhulpSettings
 import com.victorpiaskowski.taalhulp.core.Translation
@@ -43,6 +44,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /** Something that is loading, done, or failed (AI answers, translations). */
 sealed interface LoadState<out T> {
@@ -101,6 +103,8 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
     private var explanation: LoadState<String> = LoadState.Idle
     private var reviewTarget: ReviewTarget? = null
     private var review: LoadState<SentenceReview> = LoadState.Idle
+    /** While the AI is writing its review: thinking, or the changes it has written so far. */
+    private var reviewProgress: ReviewProgress? = null
 
     // Translator: typing goes into its own text instead of the app.
     private val translatorInput = StringBuilder()
@@ -560,12 +564,22 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
         }
         reviewTarget = target
         review = LoadState.Loading
+        reviewProgress = null
         renderBar()
         val language = settings.currentLanguage
         val level = settings.grammarLevel
+        // Each change shows in the panel as soon as the AI has written it. The answer is read on a
+        // network thread, so the panel is updated on the main thread.
+        val showProgress: suspend (ReviewProgress) -> Unit = { progress ->
+            withContext(Dispatchers.Main) {
+                reviewProgress = progress
+                if (panel is Panel.Review) renderBar()
+            }
+        }
         aiJob = scope.launch {
             review = try {
-                LoadState.Loaded(if (check) assistant.check(target.text, language, level) else assistant.improve(target.text, language))
+                LoadState.Loaded(if (check) assistant.check(target.text, language, level, showProgress)
+                                 else assistant.improve(target.text, language, showProgress))
             } catch (e: CancellationException) {
                 throw e
             } catch (e: Exception) {
@@ -824,28 +838,28 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
         val content = mutableListOf<View>()
         when (val state = review) {
             LoadState.Idle, LoadState.Loading -> {
-                if (target != null) {
+                val found = reviewProgress?.changes.orEmpty()
+                if (target != null && found.isEmpty()) {
                     val words = target.text.split(Regex("\\s+")).count { it.isNotEmpty() }
                     val what = if (target is ReviewTarget.Selection) "Selected text" else "Whole text"
                     content += ui.text("$what · $words word${if (words == 1) "" else "s"}", 12f, ui.colors.secondaryText, bold = true)
                     content += ui.text("“${target.text}”", 13f, ui.colors.secondaryText, maxLines = 2)
                 }
-                content += ui.text("Asking ${settings.aiProvider.title}…", 13f, ui.colors.secondaryText)
+                content += ui.text(progressLine(), 13f, ui.colors.secondaryText)
+                // The changes so far, while the AI is still going through the text.
+                for (change in found) content += changeRow(ui, change)
             }
             is LoadState.Failed -> content += ui.text(state.message, 14f, ui.colors.warning)
             is LoadState.Loaded -> {
                 val result = state.value
                 content += ui.text(result.summary, 14f, bold = true)
                 if (result.revised != target?.text) content += ui.boxed(ui.text(result.revised, 14f))
-                for (change in result.changes) {
-                    val line = ui.row(6,
-                        ui.strikethrough(ui.text(change.original, 13f, ui.colors.secondaryText, maxLines = 1)),
-                        ui.text("→", 13f),
-                        ui.text(change.replacement, 13f, bold = true, maxLines = 1),
-                    )
-                    if (change.optional) line.addView(ui.text("optional", 11f, ui.colors.tip))
-                    content += ui.column(2, listOf(line, ui.text(change.explanation, 12f, ui.colors.secondaryText)))
+                if (result.unplacedChanges > 0) {
+                    val count = result.unplacedChanges
+                    content += ui.text("$count change${if (count == 1) "" else "s"} below couldn't be found in your text, so " +
+                        "${if (count == 1) "it isn't" else "they aren't"} in the version above.", 12f, ui.colors.warning)
                 }
+                for (change in result.changes) content += changeRow(ui, change)
             }
         }
         val actions = mutableListOf<View>()
@@ -856,6 +870,25 @@ class TaalhulpInputMethodService : InputMethodService(), KeyboardView.Listener {
         }
         actions += ui.button("Done") { closePanel() }
         return ui.panel(header, content, ui.row(8, *actions.toTypedArray()), maxHeightDp = 260)
+    }
+
+    /** "Asking Claude…", "Claude is thinking…", or how many changes it has found so far. */
+    private fun progressLine(): String {
+        val name = settings.aiProvider.title
+        val progress = reviewProgress ?: return "Asking $name…"
+        if (progress.isThinking) return "$name is thinking…"
+        val count = progress.changes.size
+        return if (count == 0) "$name is going through your text…" else "$count change${if (count == 1) "" else "s"} so far…"
+    }
+
+    private fun changeRow(ui: Ui, change: SentenceReview.Change): View {
+        val line = ui.row(6,
+            ui.strikethrough(ui.text(change.original, 13f, ui.colors.secondaryText, maxLines = 1)),
+            ui.text("→", 13f),
+            ui.text(change.replacement, 13f, bold = true, maxLines = 1),
+        )
+        if (change.optional) line.addView(ui.text("optional", 11f, ui.colors.tip))
+        return ui.column(2, listOf(line, ui.text(change.explanation, 12f, ui.colors.secondaryText)))
     }
 
     private fun translatorPanel(ui: Ui): View {

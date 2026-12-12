@@ -27,12 +27,19 @@ struct ReviewPanel: View {
         } content: {
             switch model.review {
             case .idle, .loading:
-                Text("“\(request.text)”").font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                let found = model.reviewProgress?.changes ?? []
+                if found.isEmpty {
+                    Text("“\(request.text)”").font(.callout).foregroundStyle(.secondary).lineLimit(3)
+                }
                 HStack(spacing: 6) {
                     ProgressView().controlSize(.small)
-                    Text("Asking \(model.settings.aiProvider.title)…")
+                    Text(progressLine)
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                // The changes so far, while the AI is still going through the text.
+                ForEach(Array(found.enumerated()), id: \.offset) { _, change in
+                    changeRow(change)
                 }
             case .failed(let message):
                 Text(message)
@@ -76,22 +83,43 @@ struct ReviewPanel: View {
                 .fixedSize(horizontal: false, vertical: true)
         }
 
-        ForEach(Array(result.changes.enumerated()), id: \.offset) { _, change in
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 4) {
-                    Text(change.original).strikethrough()
-                    Image(systemName: "arrow.right").font(.caption2)
-                    Text(change.replacement).fontWeight(.semibold)
-                    if change.optional {
-                        Badge(text: "optional", color: KeyColors.tip)
-                    }
-                }
+        if result.unplacedChanges > 0 {
+            let count = result.unplacedChanges
+            Text("\(count) change\(count == 1 ? "" : "s") below couldn't be found in your text, so \(count == 1 ? "it isn't" : "they aren't") in the version above.")
                 .font(.caption)
-                Text(change.explanation)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                .foregroundStyle(.orange)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+
+        ForEach(Array(result.changes.enumerated()), id: \.offset) { _, change in
+            changeRow(change)
+        }
+    }
+
+    /// "Asking Claude…", "Claude is thinking…", or how many changes it has found so far.
+    private var progressLine: String {
+        let name = model.settings.aiProvider.title
+        guard let progress = model.reviewProgress else { return "Asking \(name)…" }
+        if progress.isThinking { return "\(name) is thinking…" }
+        let count = progress.changes.count
+        return count == 0 ? "\(name) is going through your text…" : "\(count) change\(count == 1 ? "" : "s") so far…"
+    }
+
+    private func changeRow(_ change: SentenceReview.Change) -> some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(spacing: 4) {
+                Text(change.original).strikethrough()
+                Image(systemName: "arrow.right").font(.caption2)
+                Text(change.replacement).fontWeight(.semibold)
+                if change.optional {
+                    Badge(text: "optional", color: KeyColors.tip)
+                }
             }
+            .font(.caption)
+            Text(change.explanation)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
         }
     }
 }

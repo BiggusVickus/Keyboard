@@ -1,8 +1,12 @@
 package com.victorpiaskowski.taalhulp.core
 
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
+import java.io.BufferedReader
 import java.io.IOException
+import kotlin.coroutines.coroutineContext
 import java.net.ConnectException
 import java.net.HttpURLConnection
 import java.net.NoRouteToHostException
@@ -24,6 +28,18 @@ data class HttpResponse(val status: Int, val body: String)
 /** Sends one HTTP request. The real one uses HttpURLConnection; tests pass a fake. */
 fun interface HttpClient {
     suspend fun send(request: HttpRequest): HttpResponse
+
+    /**
+     * Sends the request and hands over the body line by line as it arrives (streamed AI answers).
+     * Only a 200 answer is streamed (its body comes back empty); any other comes back whole.
+     * This default reads the whole body first; fakes in tests use it.
+     */
+    suspend fun stream(request: HttpRequest, onLine: suspend (String) -> Unit): HttpResponse {
+        val response = send(request)
+        if (response.status != 200) return response
+        for (line in response.body.lines()) onLine(line)
+        return HttpResponse(200, "")
+    }
 }
 
 /** A request that never got an answer, with the reason in words that point to the fix. */
@@ -40,12 +56,29 @@ class NetworkException(val reason: Reason, cause: Throwable? = null) : IOExcepti
 }
 
 object UrlConnectionHttpClient : HttpClient {
-    override suspend fun send(request: HttpRequest): HttpResponse = withContext(Dispatchers.IO) {
+    override suspend fun send(request: HttpRequest): HttpResponse =
+        exchange(request) { status, reader -> HttpResponse(status, reader?.readText() ?: "") }
+
+    /** While streaming, the read timeout is the longest pause between two lines, not the whole answer. */
+    override suspend fun stream(request: HttpRequest, onLine: suspend (String) -> Unit): HttpResponse =
+        exchange(request) { status, reader ->
+            if (status != 200) return@exchange HttpResponse(status, reader?.readText() ?: "")
+            while (reader != null) {
+                coroutineContext.ensureActive()
+                onLine(reader.readLine() ?: break)
+            }
+            HttpResponse(200, "")
+        }
+
+    private suspend fun <T> exchange(request: HttpRequest, read: suspend (Int, BufferedReader?) -> T): T = withContext(Dispatchers.IO) {
         val connection = try {
             URL(request.url).openConnection() as HttpURLConnection
         } catch (e: Exception) {
             throw NetworkException(NetworkException.Reason.HOST_NOT_FOUND, e)
         }
+        // Closing the keyboard's panel cancels the request: drop the connection at once instead of
+        // reading on until the answer ends.
+        val onCancel = coroutineContext[Job]?.invokeOnCompletion { connection.disconnect() }
         try {
             connection.requestMethod = request.method
             connection.connectTimeout = request.timeoutMs
@@ -57,7 +90,8 @@ object UrlConnectionHttpClient : HttpClient {
             }
             val status = connection.responseCode
             val stream = if (status >= 400) connection.errorStream else connection.inputStream
-            HttpResponse(status, stream?.bufferedReader(Charsets.UTF_8)?.use { it.readText() } ?: "")
+            val reader = stream?.bufferedReader(Charsets.UTF_8)
+            if (reader == null) read(status, null) else reader.use { read(status, it) }
         } catch (e: SocketTimeoutException) {
             throw NetworkException(NetworkException.Reason.TIMED_OUT, e)
         } catch (e: NoRouteToHostException) {
@@ -69,6 +103,7 @@ object UrlConnectionHttpClient : HttpClient {
         } catch (e: IOException) {
             throw NetworkException(NetworkException.Reason.OTHER, e)
         } finally {
+            onCancel?.dispose()
             connection.disconnect()
         }
     }

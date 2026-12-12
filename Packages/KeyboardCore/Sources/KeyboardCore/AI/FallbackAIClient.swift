@@ -48,4 +48,36 @@ public struct FallbackAIClient: AIClient {
         if let firstError { throw firstError }
         throw AIError.unavailable("Can't reach " + (skipped.isEmpty ? "your AI server." : skipped.joined(separator: "\n")))
     }
+
+    /// Streams from the first server that is up. A server that fails before any of the answer has
+    /// arrived hands over to the next; once the answer is showing, a failure ends it (starting over
+    /// on another server would replace what is already on screen).
+    public func stream(_ request: AIRequest) -> AsyncThrowingStream<AIStreamUpdate, Error> {
+        AIStreams.make { [candidates] yield in
+            var firstError: Error?
+            var skipped: [String] = []
+            for candidate in candidates {
+                try Task.checkCancellation()
+                if let problem = await candidate.problem() {
+                    skipped.append("\(candidate.name): \(problem)")
+                    continue
+                }
+                var answerStarted = false
+                do {
+                    for try await update in candidate.client.stream(request) {
+                        if !update.text.isEmpty { answerStarted = true }
+                        yield(update)
+                    }
+                    return
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    if answerStarted { throw error }
+                    if firstError == nil { firstError = error }
+                }
+            }
+            if let firstError { throw firstError }
+            throw AIError.unavailable("Can't reach " + (skipped.isEmpty ? "your AI server." : skipped.joined(separator: "\n")))
+        }
+    }
 }

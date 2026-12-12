@@ -74,6 +74,8 @@ final class KeyboardViewModel: ObservableObject {
     @Published private(set) var panel: Panel = .none
     @Published private(set) var explanation: LoadState<String> = .idle
     @Published private(set) var review: LoadState<SentenceReview> = .idle
+    /// While the AI is writing its review: thinking, or the changes it has written so far.
+    @Published private(set) var reviewProgress: ReviewProgress?
 
     // The text box of the ✦ menu and the translator (milestone 5)
     @Published private(set) var boxText = ""
@@ -601,13 +603,19 @@ final class KeyboardViewModel: ObservableObject {
             return
         }
         review = .loading
+        reviewProgress = nil
         let language = settings.currentLanguage
         let level = settings.grammarLevel
         aiTask = Task { [weak self] in
+            // Each change shows in the panel as soon as the AI has written it.
+            let showProgress: @MainActor (ReviewProgress) -> Void = { progress in
+                guard !Task.isCancelled else { return }
+                self?.reviewProgress = progress
+            }
             do {
                 let result = mode == .check
-                    ? try await assistant.check(text, language: language, level: level)
-                    : try await assistant.improve(text, language: language)
+                    ? try await assistant.check(text, language: language, level: level, onProgress: showProgress)
+                    : try await assistant.improve(text, language: language, onProgress: showProgress)
                 guard !Task.isCancelled else { return }
                 self?.review = .loaded(result)
             } catch {

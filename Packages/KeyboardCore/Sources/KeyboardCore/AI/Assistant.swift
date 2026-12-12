@@ -1,7 +1,7 @@
 import Foundation
 
 /// The AI's verdict on a sentence ("Is this correct?") or its rewrite ("Improve").
-public struct SentenceReview: Codable, Equatable, Sendable {
+public struct SentenceReview: Equatable, Sendable {
     public struct Change: Codable, Equatable, Hashable, Sendable {
         /// The exact words from the input.
         public let original: String
@@ -25,22 +25,34 @@ public struct SentenceReview: Codable, Equatable, Sendable {
 
     /// No real errors (optional tips don't count).
     public let isCorrect: Bool
-    /// The whole text with every change applied.
+    /// The whole text with every change applied. Built by the keyboard from `changes` (see
+    /// `ReviewAnswer.apply`), so the AI doesn't have to write the whole text out again.
     public let revised: String
     /// One short sentence for the user, e.g. "Two small errors: de/het and word order."
     public let summary: String
     public let changes: [Change]
+    /// Changes whose `original` wasn't found in the text (in order): listed, but not in `revised`.
+    public let unplacedChanges: Int
 
-    public init(isCorrect: Bool, revised: String, summary: String, changes: [Change]) {
+    public init(isCorrect: Bool, revised: String, summary: String, changes: [Change], unplacedChanges: Int = 0) {
         self.isCorrect = isCorrect
         self.revised = revised
         self.summary = summary
         self.changes = changes
+        self.unplacedChanges = unplacedChanges
     }
+}
 
-    enum CodingKeys: String, CodingKey {
-        case isCorrect = "is_correct"
-        case revised, summary, changes
+/// What has arrived of a review while the AI is still writing it.
+public struct ReviewProgress: Equatable, Sendable {
+    /// The model is thinking; nothing of the answer yet.
+    public var isThinking: Bool
+    /// The changes the AI has finished writing so far.
+    public var changes: [SentenceReview.Change]
+
+    public init(isThinking: Bool, changes: [SentenceReview.Change]) {
+        self.isThinking = isThinking
+        self.changes = changes
     }
 }
 
@@ -68,14 +80,31 @@ public struct Assistant: Sendable {
         AIJSON.stripThinking(try await client.complete(Self.explainRequest(issue, language: language)))
     }
 
-    public func check(_ text: String, language: KeyboardLanguage, level: GrammarLevel) async throws -> SentenceReview {
-        try AIJSON.decode(SentenceReview.self,
-                          from: try await client.complete(Self.checkRequest(text, language: language, level: level)))
+    /// `onProgress` gets each change as soon as the AI has written it, before the verdict.
+    public func check(_ text: String, language: KeyboardLanguage, level: GrammarLevel,
+                      onProgress: @MainActor (ReviewProgress) -> Void = { _ in }) async throws -> SentenceReview {
+        try await review(Self.checkRequest(text, language: language, level: level), of: text, onProgress: onProgress)
     }
 
-    public func improve(_ text: String, language: KeyboardLanguage) async throws -> SentenceReview {
-        try AIJSON.decode(SentenceReview.self,
-                          from: try await client.complete(Self.improveRequest(text, language: language)))
+    public func improve(_ text: String, language: KeyboardLanguage,
+                        onProgress: @MainActor (ReviewProgress) -> Void = { _ in }) async throws -> SentenceReview {
+        try await review(Self.improveRequest(text, language: language), of: text, onProgress: onProgress)
+    }
+
+    /// Streams the answer, reporting the changes as they arrive, then reads the whole answer.
+    private func review(_ request: AIRequest, of text: String,
+                        onProgress: @MainActor (ReviewProgress) -> Void) async throws -> SentenceReview {
+        var answer = ""
+        var reported: ReviewProgress?
+        for try await update in client.stream(request) {
+            answer = update.text
+            let progress = ReviewProgress(isThinking: update.isThinking, changes: ReviewAnswer.completedChanges(in: update.text))
+            if progress != reported {
+                reported = progress
+                await onProgress(progress)
+            }
+        }
+        return try ReviewAnswer.decode(answer, for: text)
     }
 
     public func translate(_ text: String, from source: KeyboardLanguage, to target: KeyboardLanguage) async throws -> Translation {
@@ -128,14 +157,18 @@ public struct Assistant: Sendable {
         }
     }
 
+    /// The changes come first, so the keyboard can show each one while the rest is still being
+    /// written; the verdict comes last, after the whole text has been gone through. The keyboard
+    /// applies the changes itself, so the text isn't written out a second time.
     static let reviewFields = """
-        Fill in the JSON fields like this:
+        Fill in the JSON fields in this order:
+        - changes: every change, in the order they appear in the text; an empty list if nothing changes. \
+        original = the words to change, copied exactly from the text (never empty: to add or remove a word, \
+        include a word next to it); replacement = what they become; explanation = one short English sentence \
+        naming the rule; optional = true for tips that are not errors; topic = the best match from the allowed \
+        list. Changes must not overlap.
         - is_correct: true if there are no real errors (optional tips don't count).
-        - revised: the whole text with all your changes applied; exactly the input if nothing changes.
         - summary: one short sentence for the user, such as "Correct!" or "Two small errors: de/het and word order."
-        - changes: every change, in order. original = the exact words from the input; replacement = what they \
-        become; explanation = one short English sentence naming the rule; optional = true for tips that are not \
-        errors; topic = the best match from the allowed list.
         """
 
     static func checkRequest(_ text: String, language: KeyboardLanguage, level: GrammarLevel) -> AIRequest {
@@ -152,7 +185,8 @@ public struct Assistant: Sendable {
         return AIRequest(system: system, prompt: prompt, schema: reviewSchema, maxTokens: reviewMaxTokens(for: text), effort: .medium)
     }
 
-    /// The answer repeats the whole text (revised) plus every change: longer texts need more room.
+    /// The answer lists every change; "Improve" can rewrite most of a long text, so longer texts
+    /// get more room.
     static func reviewMaxTokens(for text: String) -> Int {
         min(16_000, 4000 + text.utf16.count / 2)
     }
@@ -193,9 +227,6 @@ public struct Assistant: Sendable {
             {
               "type": "object",
               "properties": {
-                "is_correct": {"type": "boolean"},
-                "revised": {"type": "string"},
-                "summary": {"type": "string"},
                 "changes": {
                   "type": "array",
                   "items": {
@@ -210,9 +241,11 @@ public struct Assistant: Sendable {
                     "required": ["original", "replacement", "explanation", "optional", "topic"],
                     "additionalProperties": false
                   }
-                }
+                },
+                "is_correct": {"type": "boolean"},
+                "summary": {"type": "string"}
               },
-              "required": ["is_correct", "revised", "summary", "changes"],
+              "required": ["changes", "is_correct", "summary"],
               "additionalProperties": false
             }
             """

@@ -7,11 +7,16 @@ import org.json.JSONObject
 data class SentenceReview(
     /** No real errors (optional tips don't count). */
     val isCorrect: Boolean,
-    /** The whole text with every change applied. */
+    /**
+     * The whole text with every change applied. Built by the keyboard from [changes] (see
+     * [ReviewAnswer.apply]), so the AI doesn't have to write the whole text out again.
+     */
     val revised: String,
     /** One short sentence for the user, e.g. "Two small errors: de/het and word order." */
     val summary: String,
     val changes: List<Change>,
+    /** Changes whose original wasn't found in the text (in order): listed, but not in [revised]. */
+    val unplacedChanges: Int = 0,
 ) {
     data class Change(
         val original: String,
@@ -23,6 +28,14 @@ data class SentenceReview(
         val topic: String,
     )
 }
+
+/** What has arrived of a review while the AI is still writing it. */
+data class ReviewProgress(
+    /** The model is thinking; nothing of the answer yet. */
+    val isThinking: Boolean,
+    /** The changes the AI has finished writing so far. */
+    val changes: List<SentenceReview.Change>,
+)
 
 data class Translation(
     val translation: String,
@@ -36,11 +49,27 @@ class Assistant(private val client: AiClient) {
     suspend fun explain(issue: GrammarIssue, language: KeyboardLanguage): String =
         AiJson.stripThinking(client.complete(explainRequest(issue, language)))
 
-    suspend fun check(text: String, language: KeyboardLanguage, level: GrammarLevel): SentenceReview =
-        decodeReview(client.complete(checkRequest(text, language, level)))
+    /** [onProgress] gets each change as soon as the AI has written it, before the verdict. */
+    suspend fun check(text: String, language: KeyboardLanguage, level: GrammarLevel,
+                      onProgress: suspend (ReviewProgress) -> Unit = {}): SentenceReview =
+        review(checkRequest(text, language, level), text, onProgress)
 
-    suspend fun improve(text: String, language: KeyboardLanguage): SentenceReview =
-        decodeReview(client.complete(improveRequest(text, language)))
+    suspend fun improve(text: String, language: KeyboardLanguage,
+                        onProgress: suspend (ReviewProgress) -> Unit = {}): SentenceReview =
+        review(improveRequest(text, language), text, onProgress)
+
+    /** Streams the answer, reporting the changes as they arrive, then reads the whole answer. */
+    private suspend fun review(request: AiRequest, text: String, onProgress: suspend (ReviewProgress) -> Unit): SentenceReview {
+        var reported: ReviewProgress? = null
+        val answer = client.stream(request) { update ->
+            val progress = ReviewProgress(update.isThinking, ReviewAnswer.completedChanges(update.text))
+            if (progress != reported) {
+                reported = progress
+                onProgress(progress)
+            }
+        }
+        return ReviewAnswer.decode(answer, text)
+    }
 
     suspend fun translate(text: String, from: KeyboardLanguage, to: KeyboardLanguage): Translation {
         val o = AiJson.decodeObject(client.complete(translateRequest(text, from, to)))
@@ -92,15 +121,19 @@ class Assistant(private val client: AiClient) {
                 "Report every real error, and also suggest more natural, native-sounding phrasing, marked optional: true."
         }
 
-        private val REVIEW_FIELDS = """
-            Fill in the JSON fields like this:
+        /**
+         * The changes come first, so the keyboard can show each one while the rest is still being
+         * written; the verdict comes last, after the whole text has been gone through. The keyboard
+         * applies the changes itself, so the text isn't written out a second time.
+         */
+        val REVIEW_FIELDS = """
+            Fill in the JSON fields in this order:
+            - changes: every change, in the order they appear in the text; an empty list if nothing changes. original = the words to change, copied exactly from the text (never empty: to add or remove a word, include a word next to it); replacement = what they become; explanation = one short English sentence naming the rule; optional = true for tips that are not errors; topic = the best match from the allowed list. Changes must not overlap.
             - is_correct: true if there are no real errors (optional tips don't count).
-            - revised: the whole text with all your changes applied; exactly the input if nothing changes.
             - summary: one short sentence for the user, such as "Correct!" or "Two small errors: de/het and word order."
-            - changes: every change, in order. original = the exact words from the input; replacement = what they become; explanation = one short English sentence naming the rule; optional = true for tips that are not errors; topic = the best match from the allowed list.
         """.trimIndent()
 
-        /** The answer repeats the whole text (revised) plus every change: longer texts need more room. */
+        /** The answer lists every change; "Improve" can rewrite most of a long text, so longer texts get more room. */
         fun reviewMaxTokens(text: String): Int = minOf(16_000, 4000 + text.length / 2)
 
         fun checkRequest(text: String, language: KeyboardLanguage, level: GrammarLevel): AiRequest {
@@ -142,34 +175,14 @@ class Assistant(private val client: AiClient) {
             return AiRequest(SYSTEM, prompt, TRANSLATION_SCHEMA, 2000, AiEffort.LOW)
         }
 
-        fun decodeReview(answer: String): SentenceReview {
-            val o = AiJson.decodeObject(answer)
-            if (!o.has("revised")) throw AiException(AiMessages.UNREADABLE)
-            val changes = o.optJSONArray("changes")
-            return SentenceReview(
-                isCorrect = o.optBoolean("is_correct", false),
-                revised = o.optString("revised"),
-                summary = o.optString("summary"),
-                changes = (0 until (changes?.length() ?: 0)).mapNotNull { index ->
-                    val c = changes!!.optJSONObject(index) ?: return@mapNotNull null
-                    SentenceReview.Change(
-                        original = c.optString("original"),
-                        replacement = c.optString("replacement"),
-                        explanation = c.optString("explanation"),
-                        optional = c.optBoolean("optional", false),
-                        topic = c.optString("topic", "grammar").takeIf { it in TOPICS } ?: "grammar",
-                    )
-                },
-            )
-        }
-
-        val REVIEW_SCHEMA: String = JSONObject("""
+        /**
+         * Kept as text, not built with JSONObject: models write the fields in the schema's order
+         * (changes first), and org.json doesn't keep the order on every platform.
+         */
+        val REVIEW_SCHEMA: String = """
             {
               "type": "object",
               "properties": {
-                "is_correct": {"type": "boolean"},
-                "revised": {"type": "string"},
-                "summary": {"type": "string"},
                 "changes": {
                   "type": "array",
                   "items": {
@@ -184,17 +197,122 @@ class Assistant(private val client: AiClient) {
                     "required": ["original", "replacement", "explanation", "optional", "topic"],
                     "additionalProperties": false
                   }
-                }
+                },
+                "is_correct": {"type": "boolean"},
+                "summary": {"type": "string"}
               },
-              "required": ["is_correct", "revised", "summary", "changes"],
+              "required": ["changes", "is_correct", "summary"],
               "additionalProperties": false
             }
-        """).toString()
+        """.trimIndent()
 
         val TRANSLATION_SCHEMA: String = """
             {"type": "object", "properties": {"translation": {"type": "string"}, "notes": {"type": "string"}},
              "required": ["translation", "notes"], "additionalProperties": false}
         """.trimIndent()
+    }
+}
+
+/**
+ * The AI's answer to "Is this correct?" and "Improve":
+ *
+ *     {"changes": [{"original": …, "replacement": …, …}, …], "is_correct": …, "summary": …}
+ *
+ * The changes come first, so they can be shown while the answer is still arriving, and the
+ * corrected text is built here from them instead of being written out by the AI.
+ */
+object ReviewAnswer {
+    /** The whole answer, with revised built from the changes. */
+    fun decode(answer: String, text: String): SentenceReview {
+        val o = AiJson.decodeObject(answer)
+        if (!o.has("changes") || !o.has("summary")) throw AiException(AiMessages.UNREADABLE)
+        val list = o.optJSONArray("changes")
+        val changes = (0 until (list?.length() ?: 0)).mapNotNull { list!!.optJSONObject(it)?.let(::change) }
+        val (revised, unplaced) = apply(changes, text)
+        return SentenceReview(o.optBoolean("is_correct", false), revised, o.stringField("summary"), changes, unplaced)
+    }
+
+    private fun change(c: JSONObject) = SentenceReview.Change(
+        original = c.stringField("original"),
+        replacement = c.stringField("replacement"),
+        explanation = c.stringField("explanation"),
+        optional = c.optBoolean("optional", false),
+        topic = c.stringField("topic").takeIf { it in Assistant.TOPICS } ?: "grammar",
+    )
+
+    /**
+     * Applies the changes in order: each original is looked for after the previous change. One that
+     * isn't found (empty, misquoted, or out of order) is left out and counted.
+     */
+    fun apply(changes: List<SentenceReview.Change>, text: String): Pair<String, Int> {
+        val revised = StringBuilder()
+        var from = 0
+        var unplaced = 0
+        for (change in changes) {
+            val at = if (change.original.isEmpty()) -1 else text.indexOf(change.original, from)
+            if (at < 0) {
+                unplaced++
+                continue
+            }
+            revised.append(text, from, at).append(change.replacement)
+            from = at + change.original.length
+        }
+        revised.append(text, from, text.length)
+        return revised.toString() to unplaced
+    }
+
+    /**
+     * The changes in an answer that is still arriving: every object in the "changes" list that is
+     * already complete. Everything that structures JSON is ASCII, so scanning the characters is safe.
+     */
+    fun completedChanges(answer: String): List<SentenceReview.Change> {
+        val text = AiJson.visibleAnswer(answer).first
+        val listStart = startOfChanges(text) ?: return emptyList()
+        val changes = mutableListOf<SentenceReview.Change>()
+        var depth = 0
+        var inString = false
+        var escaped = false
+        var objectStart = -1
+        for (index in listStart + 1 until text.length) {
+            val char = text[index]
+            if (inString) {
+                when {
+                    escaped -> escaped = false
+                    char == '\\' -> escaped = true
+                    char == '"' -> inString = false
+                }
+                continue
+            }
+            when (char) {
+                '"' -> inString = true
+                '{', '[' -> {
+                    if (depth == 0 && char == '{') objectStart = index
+                    depth++
+                }
+                '}', ']' -> {
+                    if (depth == 0) return changes  // the end of the list
+                    depth--
+                    if (depth == 0 && char == '}' && objectStart >= 0) {
+                        try {
+                            changes += change(JSONObject(text.substring(objectStart, index + 1)))
+                        } catch (e: Exception) {
+                            // Not a change after all; skip it.
+                        }
+                        objectStart = -1
+                    }
+                }
+            }
+        }
+        return changes
+    }
+
+    /** Where the [ that opens the "changes" list is, or null when it hasn't arrived yet. */
+    private fun startOfChanges(text: String): Int? {
+        val key = text.indexOf("\"changes\"")
+        if (key < 0) return null
+        var index = key + "\"changes\"".length
+        while (index < text.length && (text[index].isWhitespace() || text[index] == ':')) index++
+        return if (index < text.length && text[index] == '[') index else null
     }
 }
 

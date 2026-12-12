@@ -51,7 +51,66 @@ public struct OpenAICompatibleClient: AIClient {
         do {
             return try await http.send(request)
         } catch let error as URLError {
-            throw AIError.unavailable("Can't reach your local AI server at \(baseURL.host ?? baseURL.absoluteString): \(Self.describe(error))")
+            throw unreachable(error)
+        }
+    }
+
+    private func unreachable(_ error: URLError) -> AIError {
+        .unavailable("Can't reach your local AI server at \(baseURL.host ?? baseURL.absoluteString): \(Self.describe(error))")
+    }
+
+    /// The answer as the model writes it (server-sent events, `stream: true`). A thinking model's
+    /// thinking (in `reasoning`, or a <think> block in the text) is left out and reported as thinking.
+    public func stream(_ request: AIRequest) -> AsyncThrowingStream<AIStreamUpdate, Error> {
+        AIStreams.make { [self] yield in
+            guard !model.isEmpty else {
+                throw AIError.notConfigured("Enter the local model name in the Taalhulp app (Settings → AI helper).")
+            }
+            var (response, lines) = try await openStream(try makeRequest(request, stream: true))
+            if response.statusCode == 400, !thinking {
+                // As in `complete`: a server that rejects "reasoning_effort" is asked again without it.
+                let body = try await ServerSentEvents.collect(lines)
+                guard body.localizedCaseInsensitiveContains("reasoning") else { throw AIError.http(status: 400, message: body) }
+                (response, lines) = try await openStream(try makeRequest(request, turnOffThinking: false, stream: true))
+            }
+            guard response.statusCode == 200 else {
+                throw AIError.http(status: response.statusCode, message: try await ServerSentEvents.collect(lines))
+            }
+            var raw = ""
+            var reasoned = false
+            var finishReason: String?
+            do {
+                for try await line in lines {
+                    guard let event = ServerSentEvents.data(line) else { continue }
+                    if let error = event["error"] {
+                        let message = (error as? [String: Any])?["message"] as? String ?? (error as? String) ?? ""
+                        throw AIError.unavailable("Your local AI server stopped with an error: \(message)")
+                    }
+                    guard let choice = (event["choices"] as? [[String: Any]])?.first else { continue }
+                    if let reason = choice["finish_reason"] as? String { finishReason = reason }
+                    let delta = choice["delta"] as? [String: Any] ?? [:]
+                    // Ollama sends thinking as "reasoning"; other servers as "reasoning_content".
+                    let thought = (delta["reasoning"] as? String) ?? (delta["reasoning_content"] as? String) ?? ""
+                    if !thought.isEmpty { reasoned = true }
+                    let piece = delta["content"] as? String ?? ""
+                    guard !piece.isEmpty || !thought.isEmpty else { continue }
+                    raw += piece
+                    let visible = AIJSON.visibleAnswer(raw)
+                    yield(AIStreamUpdate(text: visible.text, isThinking: visible.isThinking || (visible.text.isEmpty && reasoned)))
+                }
+            } catch let error as URLError {
+                throw unreachable(error)
+            }
+            yield(AIStreamUpdate(text: try Self.answer(raw: raw, reasoned: reasoned, finishReason: finishReason),
+                                 isThinking: false))
+        }
+    }
+
+    private func openStream(_ request: URLRequest) async throws -> (HTTPURLResponse, AsyncThrowingStream<String, Error>) {
+        do {
+            return try await http.lines(request)
+        } catch let error as URLError {
+            throw unreachable(error)
         }
     }
 
@@ -110,7 +169,7 @@ public struct OpenAICompatibleClient: AIClient {
         }
     }
 
-    func makeRequest(_ request: AIRequest, turnOffThinking: Bool = true) throws -> URLRequest {
+    func makeRequest(_ request: AIRequest, turnOffThinking: Bool = true, stream: Bool = false) throws -> URLRequest {
         var system = request.system
         if let schema = request.schema {
             // Local servers don't all support structured output, so ask for the JSON in words.
@@ -124,7 +183,7 @@ public struct OpenAICompatibleClient: AIClient {
             ],
             "temperature": 0.2,
             "max_tokens": thinking ? max(request.maxTokens, Self.thinkingMaxTokens) : request.maxTokens,
-            "stream": false,
+            "stream": stream,
         ]
         if !thinking, turnOffThinking {
             body["reasoning_effort"] = "none"
@@ -133,7 +192,8 @@ public struct OpenAICompatibleClient: AIClient {
         var urlRequest = URLRequest(url: baseURL.appendingPathComponent("chat/completions"))
         urlRequest.httpMethod = "POST"
         // Local models can be slow, especially the first request after loading (up to a minute
-        // for a 27B model), and much slower while thinking.
+        // for a 27B model), and much slower while thinking. While streaming this is the longest
+        // pause between two pieces, not the whole answer.
         urlRequest.timeoutInterval = thinking ? 600 : 180
         urlRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
         urlRequest.httpBody = try JSONSerialization.data(withJSONObject: body)
@@ -158,13 +218,18 @@ public struct OpenAICompatibleClient: AIClient {
               let choice = response.choices.first
         else { throw AIError.invalidResponse }
         let raw = choice.message.content ?? ""
+        return try answer(raw: raw, reasoned: !(choice.message.reasoning ?? "").isEmpty, finishReason: choice.finish_reason)
+    }
+
+    /// The answer without thinking; says why when there is none.
+    static func answer(raw: String, reasoned: Bool, finishReason: String?) throws -> String {
         let text = AIJSON.stripThinking(raw)
         if text.isEmpty {
-            let thought = !(choice.message.reasoning ?? "").isEmpty || raw.contains("<think>")
-            if choice.finish_reason == "length", thought {
+            let thought = reasoned || raw.contains("<think>")
+            if finishReason == "length", thought {
                 throw AIError.unavailable("The model used up the whole answer length thinking. Turn off \"Let the model think\" in the Taalhulp app (Settings → AI helper).")
             }
-            throw choice.finish_reason == "length" ? AIError.truncated : AIError.emptyResponse
+            throw finishReason == "length" ? AIError.truncated : AIError.emptyResponse
         }
         return text
     }

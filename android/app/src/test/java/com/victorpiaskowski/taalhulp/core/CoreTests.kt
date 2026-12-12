@@ -212,18 +212,19 @@ class LocalAiTests {
 class AssistantTests {
     @Test fun decodesReviewWrappedInChatter() {
         val answer = """<think>hmm</think> Sure! ```json
-            {"is_correct": false, "revised": "Ik heb het huis.", "summary": "One error.",
-             "changes": [{"original": "de", "replacement": "het", "explanation": "huis is a het-word", "optional": false, "topic": "weird"}]}
+            {"changes": [{"original": "de huis", "replacement": "het huis", "explanation": "huis is a het-word", "optional": false, "topic": "weird"}],
+             "is_correct": false, "summary": "One error."}
             ```"""
-        val review = Assistant.decodeReview(answer)
+        val review = ReviewAnswer.decode(answer, "Ik heb de huis.\n")
         assertFalse(review.isCorrect)
-        assertEquals("Ik heb het huis.", review.revised)
+        assertEquals("Ik heb het huis.\n", review.revised)
         assertEquals("grammar", review.changes.single().topic)
+        assertEquals(0, review.unplacedChanges, "")
     }
 
     @Test fun garbageIsAnError() {
         try {
-            Assistant.decodeReview("no json here")
+            ReviewAnswer.decode("no json here", "x")
             fail("expected an error")
         } catch (e: AiException) {
             assertEquals(AiMessages.UNREADABLE, e.message)
@@ -283,5 +284,192 @@ class TranslationTests {
         } catch (e: AiException) {
             assertTrue(e.message!!.contains("translation server"))
         }
+    }
+}
+
+private fun change(original: String, replacement: String) =
+    SentenceReview.Change(original, replacement, explanation = "", optional = false, topic = "grammar")
+
+class ReviewAnswerTests {
+    @Test fun changesAreAppliedInOrder() {
+        val text = "Ik heb het boek gelezen en het boek was goed."
+        val (revised, unplaced) = ReviewAnswer.apply(listOf(change("het boek", "dat boek"), change("het boek", "het verhaal")), text)
+        assertEquals("Ik heb dat boek gelezen en het verhaal was goed.", revised)
+        assertEquals(0, unplaced, "")
+    }
+
+    @Test fun changesThatAreNotFoundAreLeftOut() {
+        val (revised, unplaced) = ReviewAnswer.apply(
+            listOf(change("", "x"), change("not there", "y"), change("huis", "het huis")), "Ik zie huis.")
+        assertEquals("Ik zie het huis.", revised)
+        assertEquals(2, unplaced, "")
+    }
+
+    @Test fun outOfOrderChangeIsLeftOut() {
+        val (revised, unplaced) = ReviewAnswer.apply(listOf(change("b", "B"), change("a", "A")), "a b")
+        assertEquals("a B", revised)
+        assertEquals(1, unplaced, "")
+    }
+
+    @Test fun completedChangesInAPartialAnswer() {
+        val partial = """{"changes": [{"original": "a \"quoted\" {brace}", "replacement": "b", "explanation": "x", "optional": false, "topic": "style"},
+            {"original": "c", "replacement": "d", "explanation": "y", "optional": true, "topic": "grammar"},
+            {"original": "e", "replacem"""
+        assertEquals(listOf("a \"quoted\" {brace}", "c"), ReviewAnswer.completedChanges(partial).map { it.original })
+    }
+
+    @Test fun completedChangesStopAtTheEndOfTheList() {
+        val answer = """```json {"changes": [{"original": "a", "replacement": "b", "explanation": "", "optional": false, "topic": "grammar"}], "is_correct": false, "summary": "{x}"}"""
+        assertEquals(1, ReviewAnswer.completedChanges(answer).size, "")
+    }
+
+    @Test fun noChangesWhileThinkingOrBeforeTheList() {
+        assertTrue(ReviewAnswer.completedChanges("""<think>{"changes": [{"original": "a"}]""").isEmpty())
+        assertTrue(ReviewAnswer.completedChanges("""{"chan""").isEmpty())
+        assertTrue(ReviewAnswer.completedChanges("").isEmpty())
+    }
+
+    @Test fun visibleAnswer() {
+        assertEquals("{\"a\"" to false, AiJson.visibleAnswer("<think>hmm</think> {\"a\""))
+        assertEquals("" to true, AiJson.visibleAnswer("<think>still going"))
+    }
+
+    @Test fun schemaListsChangesFirstWithoutRevisedText() {
+        val schema = JSONObject(Assistant.REVIEW_SCHEMA)
+        assertEquals(listOf("changes", "is_correct", "summary"), AiJson.strings(schema.getJSONArray("required")))
+        assertFalse(schema.getJSONObject("properties").has("revised"))
+        assertTrue("models write the fields in the schema's order",
+            Assistant.REVIEW_SCHEMA.indexOf("\"changes\"") < Assistant.REVIEW_SCHEMA.indexOf("\"is_correct\""))
+        assertTrue(Assistant.REVIEW_FIELDS.startsWith("Fill in the JSON fields in this order:\n- changes"))
+    }
+}
+
+/** Collects the updates of a streamed answer. */
+private suspend fun AiClient.updates(request: AiRequest = AiRequest("", "")): List<AiStreamUpdate> {
+    val all = mutableListOf<AiStreamUpdate>()
+    stream(request) { all += it }
+    return all
+}
+
+class StreamingTests {
+    private fun claudeEvents(lines: List<String>, stopReason: String = "end_turn"): String {
+        val body = mutableListOf("event: message_start", """data: {"type": "message_start", "message": {"id": "msg_1"}}""", "")
+        for (line in lines) body += listOf("event: x", "data: $line", "")
+        body += listOf("""data: {"type": "message_delta", "delta": {"stop_reason": "$stopReason"}}""", "", """data: {"type": "message_stop"}""", "")
+        return body.joinToString("\n")
+    }
+
+    private fun claude(body: String, status: Int = 200) =
+        ClaudeClient("k", "claude-sonnet-5-5", FakeHttp(ClaudeClient.ENDPOINT to (status to body)))
+
+    @Test fun claudeTextArrivesPieceByPiece() = runBlocking {
+        val http = FakeHttp(ClaudeClient.ENDPOINT to (200 to claudeEvents(listOf(
+            """{"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": ""}}""",
+            """{"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}""",
+            """{"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}""",
+            """{"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "Huis is "}}""",
+            """{"type": "ping"}""",
+            """{"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": "a het-word."}}""",
+        ))))
+        val all = ClaudeClient("k", "claude-sonnet-5-5", http).updates()
+        assertEquals(listOf("", "Huis is ", "Huis is a het-word.", "Huis is a het-word."), all.map { it.text })
+        assertTrue(all.first().isThinking)
+        assertTrue(JSONObject(http.requests.single().body!!).getBoolean("stream"))
+    }
+
+    @Test fun claudeRefusalIsAnError() = runBlocking {
+        val body = claudeEvents(listOf("""{"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": "{\"cha"}}"""), "refusal")
+        try {
+            claude(body).updates()
+            fail("expected an error")
+        } catch (e: AiException) {
+            assertEquals(AiMessages.REFUSED, e.message)
+        }
+    }
+
+    @Test fun claudeHttpErrorIsShown() = runBlocking {
+        try {
+            claude("""{"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}""", status = 529).updates()
+            fail("expected an error")
+        } catch (e: AiException) {
+            assertEquals("Overloaded", e.message)
+        }
+    }
+
+    @Test fun claudeErrorEventMidStream() = runBlocking {
+        try {
+            claude("event: error\n" + """data: {"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}""").updates()
+            fail("expected an error")
+        } catch (e: AiException) {
+            assertEquals("Claude: Overloaded", e.message)
+        }
+    }
+
+    private fun chunks(deltas: List<String>, finish: String = "stop"): String =
+        (deltas.map { """data: {"choices": [{"index": 0, "delta": $it, "finish_reason": null}]}""" } +
+            """data: {"choices": [{"index": 0, "delta": {}, "finish_reason": "$finish"}]}""" + "data: [DONE]")
+            .joinToString("\n\n")
+
+    private fun local(body: String, thinking: Boolean = false) = OpenAiCompatibleClient.create(
+        "http://pc:11434/v1", "qwen3:14b", thinking, FakeHttp("http://pc:11434/v1/chat/completions" to (200 to body)))!!
+
+    @Test fun localThinkBlockIsReportedAsThinking() = runBlocking {
+        val all = local(chunks(listOf(
+            """{"content": "<think>"}""", """{"content": "hmm"}""", """{"content": "</think>\n"}""",
+            """{"content": "{\"translation\": "}""", """{"content": "\"Hallo\", \"notes\": \"\"}"}""",
+        ))).updates()
+        assertEquals(listOf(true, true), all.take(2).map { it.isThinking })
+        assertEquals(AiStreamUpdate("""{"translation": "Hallo", "notes": ""}""", isThinking = false), all.last())
+    }
+
+    @Test fun localReasoningFieldIsThinking() = runBlocking {
+        val all = local(chunks(listOf("""{"reasoning": "Let me see"}""", """{"content": "{}"}""")), thinking = true).updates()
+        assertEquals(AiStreamUpdate("", isThinking = true), all.first())
+        assertEquals("{}", all.last().text)
+    }
+
+    @Test fun localCutOffWhileThinkingSaysSo() = runBlocking {
+        try {
+            local(chunks(listOf("""{"reasoning": "on and on"}"""), finish = "length"), thinking = true).updates()
+            fail("expected an error")
+        } catch (e: AiException) {
+            assertTrue(e.message!!.contains("Let the model think"))
+        }
+    }
+
+    @Test fun eachChangeIsReportedWhenItIsComplete() = runBlocking {
+        val pieces = listOf(
+            """{"changes": [{"original": "woon", "replacement": "woonde", "explanation": "past", "optional": true, """,
+            """"topic": "verbForms"}, {"original": "het stad", "replacement": "de stad", """,
+            """"explanation": "de-word", "optional": false, "topic": "articles"}], "is_correct": false, "summary": "Two changes."}""",
+        )
+        val ai = object : AiClient {
+            override suspend fun complete(request: AiRequest) = pieces.joinToString("")
+            override suspend fun stream(request: AiRequest, onUpdate: suspend (AiStreamUpdate) -> Unit): String {
+                onUpdate(AiStreamUpdate("", isThinking = true))
+                var text = ""
+                for (piece in pieces) {
+                    text += piece
+                    onUpdate(AiStreamUpdate(text, isThinking = false))
+                }
+                return text
+            }
+        }
+        val reported = mutableListOf<ReviewProgress>()
+        val review = Assistant(ai).check("Ik woon in het stad.", KeyboardLanguage.DUTCH, GrammarLevel.POLISH) { reported += it }
+        assertEquals(listOf(true, false, false, false), reported.map { it.isThinking })
+        assertEquals(listOf(0, 0, 1, 2), reported.map { it.changes.size })
+        assertEquals("Ik woonde in de stad.", review.revised)
+        assertEquals("Two changes.", review.summary)
+    }
+
+    @Test fun piTakesOverWhenPcFailsBeforeAnswering() = runBlocking {
+        val failing = AiClient { throw AiException("boom") }
+        val pi = AiClient { "{}" }
+        val client = FallbackAiClient(listOf(
+            FallbackAiClient.Candidate("pc", failing) { null },
+            FallbackAiClient.Candidate("pi", pi) { null },
+        ))
+        assertEquals("{}", client.updates().last().text)
     }
 }
